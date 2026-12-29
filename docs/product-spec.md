@@ -1,11 +1,30 @@
 # Fulla Product Spec
 
-## Revision 2 · December 29, 2026
+## Revision 3 · December 30, 2026
 
-This amendment records the decisions made during the redesign. It takes
-precedence over conflicting clauses in the August baseline below. The choice of
-history backend and the default vault policy remain open. The running prototype
-at `e24c95d` still implements the earlier model.
+These December decisions take precedence over conflicting clauses in the
+historical baseline. The prototype at `e24c95d` still uses the earlier model.
+
+### Vaults, history and agent access
+
+Use Fulla-native per-entry history for sync and recovery. Revisit the choice
+if it starts to require a general repository engine. Keep Git-hosted exchange
+as a possible future transport. Defer Git transport code and plugin machinery.
+
+One shared `default` vault handles ordinary commands. Use folders for
+organization and create additional vaults only for distinct sharing needs.
+Creation, membership and default changes are explicit. A working directory
+cannot select a vault. An unknown vault fails without creation or fallback.
+Ordinary sync covers all applicable shared vaults. Explicit cross-vault
+search identifies the vault of each result.
+
+New members receive current values and the ancestry needed to sync. Sending
+historical values, including deleted ones, requires explicit opt-in. A
+conflicted entry cannot be used implicitly. An agent can select a revision
+for one use without resolving the conflict. Unrelated entries stay usable.
+
+Target unattended, full-access agents. Sandboxed execution is outside the
+support matrix. Distinguish permission denial from lock contention.
 
 ### What a provisioned agent can do
 
@@ -50,10 +69,10 @@ leave sources and their Git history intact. Shell interoperability after
 migration and importing old Git history are outside the requirement.
 
 Keep ordinary age-readable ciphertext and support recovering an older or
-deleted value months later. History storage and replication policy remain
-undecided. Avoid complete snapshots on ordinary writes. An explicit no-history
-mode retains no automatic old values. Deletion knowledge needed for sync is
-distinct from retained values. Keep explicit disaster recovery and scoped
+deleted value months later. Avoid complete snapshots on ordinary
+writes. An explicit no-history mode retains no automatic old values.
+Sync must remember deletions separately from retained values. Keep
+explicit disaster recovery and scoped
 recovery exports. Record durable evidence where trust or recovery depends on
 it. Use one small metadata layout, refuse incompatible writes, and require
 migration fixtures when a format actually changes.

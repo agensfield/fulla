@@ -1,7 +1,8 @@
-# Proposed history and vault design
+# Native history and proposed entry design
 
-December 29, 2026. Design for discussion. The prototype at `e24c95d` still
-uses local Git history and whole-tree snapshots.
+December 30, 2026. [Revision 3](product-spec.md) chooses native history
+and the default vault policy. The file layout, identifiers and field syntax
+below are proposals. The prototype still addresses entries by file path.
 
 ## One question drives the design
 
@@ -53,29 +54,60 @@ thousands of names before adding an index. Keep names and descriptions out of
 public logs. Decide whether to encrypt the local catalog before fixing the
 format. Validate that a machine can recover values using standard age tools.
 
-## Boundaries to settle
+## Proposed address and record
 
-- Prefer one configured default vault for ordinary commands. Paths such as
-  `work/deploy` organize entries within it. Only an explicit administrative
-  command creates a vault or changes its members. Never auto-create a missing
-  vault or silently fall back to another. Report membership separately from
-  last acknowledged sync. Offer explicit cross-vault discovery by metadata.
-- Recommend refusing ambiguous use until resolution. Let an authorized agent
-  select a particular revision for one command without resolving it globally.
-- Decide whether a new member receives old secret values, including deleted
-  ones. Ancestry can travel without all historical values. A no-history store
-  still needs deletion and ancestry records. Do not purge these by age alone.
-- Decide what a restored or retired machine must prove before rejoining.
-  Test a stale restore, a revoked member, and a never-before-seen vault.
-- A future Git remote could carry separately protected exchange bundles.
-  Local private identities, machine-specific ciphertext and plaintext catalogs
-  do not belong in that remote. Defer transport design and implementation.
+Treat a credential as the unit that rotates, syncs and restores together.
+Use a short, editable name within a vault, such as `ci/publish`. Include the
+service, purpose, account label and environment in searchable metadata when
+useful. Keep credentials and sensitive account identifiers out of these hints.
+Search returns metadata and available field names without retrieving values.
 
-## What would change the recommendation
+- Generate a random 128-bit ID for each entry, encoded as 26 lowercase
+  Crockford Base32 characters. Return the full ID in JSON. Scripts should
+  specify the vault and full ID. A rename preserves references. Reusing a
+  deleted name creates a distinct ID.
+- Display an unambiguous prefix such as `@7km3w2df`. Resolve within the
+  selected vault, including known deleted IDs when checking uniqueness.
+  Reject ambiguous prefixes and ask for more characters. A prefix unique on
+  one offline peer can be ambiguous elsewhere. Never persist a prefix as
+  identity or treat an ID as authorization.
+- Give each revision a separate ID. Using an entry ID follows the current
+  value. Selecting a revision pins a specific version. Resolve every field
+  from the same entry against one revision per invocation.
+- Start with one exact-byte field for a simple token. Support a flat set of
+  named fields for credentials used together. Require a field for a record
+  with several fields. Never pick the first field or dump the whole record.
+  Each field can reference an ordinary age file. A revision references the
+  complete set so unchanged fields can reuse existing ciphertext.
+- A grouped write validates all inputs before publishing one revision. A
+  stale edit fails or conflicts. Avoid automatic field merges, nested schemas
+  and service-specific types. Independently rotated credentials stay separate.
 
-Compare the native approach with Git on the same three-peer drill. Require
-offline edits, deletion, rename, relay, concurrent changes, explicit resolution,
-restoration and an interrupted retry. Measure fresh reads, write cost, storage
-growth and the amount of recovery code. If native history needs a second
-journal or a general repository engine, revisit the choice. No branches,
-checkout, text merges, packfiles or plugin framework are needed for this trial.
+Illustrative commands for a two-field credential supplied by a private card:
+
+```sh
+fulla add ci/publish --field-file client_id="$ID_FILE" --field-file client_secret="$SECRET_FILE"
+fulla search publish --json
+fulla run --env CLIENT_ID=ci/publish::client_id --env CLIENT_SECRET=ci/publish::client_secret -- deploy
+fulla info @7km3w2df
+```
+
+A single-value entry remains usable as `fulla run --env TOKEN=ci/token -- deploy`.
+Before fixing syntax, exercise literal names containing `@`, `::` or `=`.
+Migration must preserve such names, with an unambiguous way to address them.
+Import each pa entry independently. Never infer field groupings from paths.
+
+## Review before freezing the format
+
+Ask a reviewer outside the implementation to walk through an offline edit,
+delete, rename, relay, resolution, restore and interruption on three peers.
+Show the files touched by one edit, read latency, write cost and retained
+bytes as history grows. Ask which code can be removed. Reconsider Git before
+adding a second journal, a separate history engine, branches, checkout or
+packfiles. Do not build two backends for comparison.
+
+Test enrolling a new machine through a relay. Ancestry must travel without
+pre-enrollment secret values unless an explicit history transfer is requested.
+A stale restore, revoked member and re-enrollment still need a concrete design.
+A future Git host could store independently protected exchange bundles. Keep
+local identities and private catalogs off that transport.
