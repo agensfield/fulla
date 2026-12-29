@@ -60,6 +60,10 @@ func (a *App) help(p invocation) {
 		case "add", "edit":
 			a.line("\n  Provide one file or descriptor per entry, or name fields on one entry.")
 			a.line("  fulla add ci --field-file user=./user --field-fd token=3 --map TOKEN=token")
+		case "move":
+			a.line("  Rename one field with fulla move ci::old ci::new. Mappings follow it.")
+		case "remove":
+			a.line("  Use ci::field to remove a field. Name the entry to remove it entirely.")
 		case "sync":
 			a.line("\n  -n previews both directions. -y applies changes including deletions.")
 			a.line("  --history also sends retained values to one named peer.")

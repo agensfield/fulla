@@ -101,6 +101,16 @@ func TestStructuredRun(t *testing.T) {
 	if _, err = os.Stat(string(name)); !os.IsNotExist(err) {
 		t.Fatal("private file not removed")
 	}
+	f.run(0, "", "move", "ci::user", "ci::login")
+	if !strings.Contains(f.run(0, "", "run", "-i", "ci", "-n", "-j"), `"field":"login"`) {
+		t.Fatal("mapping lost on rename")
+	}
+	f.run(0, "", "remove", "ci::login", "-y")
+	f.run(2, "", "run", "-i", "ci", "-n")
+	f.run(2, "", "remove", "ci::password", "-y")
+	if f.run(0, "", "show", "ci") != "fixture" {
+		t.Fatal("removed last field")
+	}
 }
 func TestNoHistory(t *testing.T) {
 	f := setup(t)

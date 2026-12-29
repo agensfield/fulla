@@ -123,8 +123,18 @@ func (a *App) mutate(p invocation, c *config.Resolved, s *store.Store, v *store.
 			return nil, e
 		}
 		action := map[string]string{"add": "Added", "edit": "Edited", "remove": "Removed", "move": "Moved", "resolve": "Resolved", "history restore": "Restored"}[op.Command]
-		a.line("%s %s", verb(p, "Would "+op.Command, action), r.Name)
-		row := object{"action": op.Command, "name": r.Name}
+		label := r.Name
+		if op.Command == "remove" || op.Command == "move" {
+			label = op.Args[0]
+			if op.Command == "move" {
+				label += " → " + op.Args[1]
+			}
+		}
+		a.line("%s %s", verb(p, "Would "+op.Command, action), label)
+		row := object{"action": op.Command, "name": r.Name, "reference": op.Args[0]}
+		if op.Command == "move" {
+			row["destination"] = op.Args[1]
+		}
 		if !dry {
 			row["id"] = r.Entry
 			row["revision"] = r.ID
@@ -142,7 +152,7 @@ func (a *App) mutate(p invocation, c *config.Resolved, s *store.Store, v *store.
 func (a *App) change(p invocation, c *config.Resolved, s *store.Store, v *store.Vault, dry bool, used map[string]bool) (*store.Revision, error) {
 	ref := p.Args[0]
 	field := ""
-	if p.Command == "edit" {
+	if p.Command == "edit" || p.Command == "remove" || p.Command == "move" {
 		var has bool
 		ref, field, has = strings.Cut(ref, "::")
 		if has && field == "" {
@@ -196,6 +206,37 @@ func (a *App) change(p invocation, c *config.Resolved, s *store.Store, v *store.
 		}
 	}
 	r := store.Fork(old)
+	if field != "" && (p.Command == "move" || p.Command == "remove") {
+		id, ok := r.Fields[field]
+		if !ok {
+			return nil, fault.New("field.not_found", "field not found")
+		}
+		replacement := ""
+		if p.Command == "move" {
+			target, f, has := strings.Cut(p.Args[1], "::")
+			if !has || target != ref || f == "" {
+				return nil, fault.Usage("rename fields within one entry using ENTRY::OLD ENTRY::NEW")
+			}
+			if _, exists := r.Fields[f]; exists {
+				return nil, fault.New("field.exists", "field already exists")
+			}
+			replacement = f
+			r.Fields[f] = id
+		} else if len(r.Fields) == 1 {
+			return nil, fault.Usage("remove the entire entry explicitly to delete its last field")
+		}
+		delete(r.Fields, field)
+		for k, f := range r.Env {
+			if f == field {
+				if replacement == "" {
+					delete(r.Env, k)
+				} else {
+					r.Env[k] = replacement
+				}
+			}
+		}
+		return r, v.Append(r, s.Device)
+	}
 	switch p.Command {
 	case "resolve":
 		if p.has("as") {
