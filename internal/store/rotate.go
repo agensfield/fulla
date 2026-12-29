@@ -50,7 +50,14 @@ func (s *Store) Rotate() error {
 			delete(s.Groups, name)
 			continue
 		}
-		g.Rejoin = true
+		// Preserve membership proof even if the next SSH session must be
+		// initiated by this machine. Both decisions publish with the catalog.
+		if err = s.Decide(g, next.Member(), false); err != nil {
+			return err
+		}
+		if err = next.Decide(g, s.Member(), true); err != nil {
+			return err
+		}
 		g.Accept = ""
 	}
 	s.pending = next.pending

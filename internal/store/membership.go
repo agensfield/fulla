@@ -44,7 +44,6 @@ type Group struct {
 	Roster Roster
 	Routes map[string]Route
 	Accept string
-	Rejoin bool
 }
 type Roster struct {
 	Vault     string
@@ -214,11 +213,33 @@ func (s *Store) Pending(name string) []string {
 	if g == nil {
 		return out
 	}
+	active, _ := g.Roster.Active()
 	for alias, r := range g.Routes {
+		if _, ok := active[r.Fingerprint]; !ok {
+			continue
+		}
 		if r.Acknowledged < len(s.Vaults[name].Revisions)+len(g.Roster.Decisions) {
 			out = append(out, alias)
 		}
 	}
 	slices.Sort(out)
 	return out
+}
+
+// A replacement is introduced by its predecessor and retires it. An ordinary
+// independent grant cannot silently replace a saved SSH route.
+func (r Roster) replaces(fp string) string {
+	for _, d := range r.Decisions {
+		c := d.Change
+		if !c.Remove || c.By != fp {
+			continue
+		}
+		old := c.Subject.Fingerprint()
+		for _, grant := range r.Decisions {
+			if !grant.Change.Remove && grant.Change.By == old && grant.Change.Subject.Fingerprint() == fp {
+				return old
+			}
+		}
+	}
+	return ""
 }

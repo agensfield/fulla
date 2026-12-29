@@ -32,8 +32,8 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 	}
 	switch p.Command {
 	case "peer accept":
-		if len(p.Args) > 0 || (!g.Rejoin && (len(g.Roster.Decisions) != 0 || len(s.Vaults[vault].Revisions) != 0)) {
-			return nil, fault.Usage("accept requires an empty, unpaired vault")
+		if len(p.Args) > 0 || (len(g.Roster.Decisions) == 0 && len(s.Vaults[vault].Revisions) != 0) {
+			return nil, fault.Usage("initial enrollment requires an empty vault")
 		}
 		g.Accept = fp
 		a.line("Ready for enrollment by %s", fp)
@@ -63,6 +63,9 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 	}
 	alias := p.Args[0]
 	if p.Command == "peer add" {
+		if old, ok := g.Routes[alias]; ok && old.Fingerprint != fp {
+			return nil, fault.Usage("use peer rotate to repin an existing route")
+		}
 		route := store.Route{Host: p.value("host"), Binary: p.value("remote-binary"), Store: p.value("remote-store"), Config: p.value("ssh-config"), Fingerprint: fp}
 		if route.Host == "" {
 			route.Host = alias
@@ -82,18 +85,12 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		return nil, err
 	}
 	m, ok := members[id]
-	if !ok {
-		return nil, fault.New("peer.not_found", "unknown or removed peer")
-	}
 	if p.Command == "peer rotate" {
 		route, ok := g.Routes[alias]
 		if !ok || route.Fingerprint == fp {
 			return nil, fault.Usage("select a route and independently verified new fingerprint")
 		}
-		if err = s.Decide(g, m, true); err != nil {
-			return nil, err
-		}
-		delete(g.Routes, alias)
+
 		route.Fingerprint = fp
 		result, e := contact(s, vault, alias, route, true, false, false)
 		if e != nil {
@@ -102,6 +99,9 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		a.line("Rotated %s", alias)
 		return result, nil
 	}
+	if !ok && p.Command != "peer remove" {
+		return nil, fault.New("peer.not_found", "unknown or removed peer")
+	}
 	if p.Command == "peer show" {
 		a.line("%s  %s", alias, id)
 		return object{"fingerprint": id, "member": m, "route": g.Routes[alias]}, nil
@@ -109,8 +109,12 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 	if err = a.confirm(p, fmt.Sprintf("Remove %s from %s? Existing copies remain. [y/N] ", id, vault)); err != nil {
 		return nil, err
 	}
-	if err = s.Decide(g, m, true); err != nil {
-		return nil, err
+	if ok {
+		if err = s.Decide(g, m, true); err != nil {
+			return nil, err
+		}
+	} else if _, exists := g.Routes[alias]; !exists {
+		return nil, fault.New("peer.not_found", "unknown peer")
 	}
 	maps.DeleteFunc(g.Routes, func(_ string, r store.Route) bool { return r.Fingerprint == id })
 	a.line("Removed %s. Sync other members to propagate.", id)

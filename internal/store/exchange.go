@@ -146,14 +146,9 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	g := s.Group(req.Vault)
 	fp := req.From.Fingerprint()
 	joining := req.Enroll && g.Accept == fp && len(v.Revisions) == 0 && len(g.Roster.Decisions) == 0
-	rejoin := req.Enroll && g.Rejoin && g.Accept == fp
-	if !joining && !rejoin {
-		members, e := g.Roster.Active()
-		if e != nil || !members[s.Fingerprint()].valid() {
-			return untrusted()
-		}
-		// The caller may be a new member carrying its introduction. It has to
-		// provide that evidence before seeing this vault's inventory.
+	members, e := g.Roster.Active()
+	if e != nil || !members[s.Fingerprint()].valid() {
+		return untrusted()
 	}
 	nonce, sealed, e := challenge(req.From)
 	if e != nil {
@@ -192,14 +187,17 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	if e = check(g, s.Fingerprint(), fp); e != nil {
 		return e
 	}
-	if rejoin {
-		g.Rejoin = false
+	if !joining && !members[fp].valid() && g.Roster.replaces(fp) != "" && g.Accept != fp {
+		return untrusted()
+	}
+	accepted := g.Accept == fp
+	if accepted {
 		g.Accept = ""
 	}
 	if e = c.send(g.Roster); e != nil {
 		return e
 	}
-	changed := joining || rejoin || before != len(g.Roster.Decisions)
+	changed := joining || accepted || before != len(g.Roster.Decisions)
 	if !req.Enroll {
 		var theirs *Vault
 		if e = c.recv(&theirs); e != nil {
@@ -275,14 +273,12 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 		return result, untrusted()
 	}
 	before := len(g.Roster.Decisions)
-	if enroll {
-		if old, ok := g.Routes[alias]; ok && old.Fingerprint != fp {
-			return result, untrusted()
-		}
+	old, known := g.Routes[alias]
+	repin := enroll && known && old.Fingerprint != fp
+	if enroll && !repin {
 		if e = s.Decide(g, h.To, false); e != nil {
 			return result, e
 		}
-		g.Routes[alias] = route
 	}
 	if e = c.send(g.Roster); e != nil {
 		return result, e
@@ -296,6 +292,15 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	}
 	if e = check(g, s.Fingerprint(), fp); e != nil {
 		return result, e
+	}
+	if repin {
+		active, _ := g.Roster.Active()
+		if active[old.Fingerprint].valid() {
+			return result, untrusted()
+		}
+	}
+	if enroll {
+		g.Routes[alias] = route
 	}
 	changed := enroll || before != len(g.Roster.Decisions)
 	if !enroll {
