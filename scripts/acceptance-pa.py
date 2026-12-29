@@ -77,6 +77,16 @@ with tempfile.TemporaryDirectory() as tmp:
     applied = json.loads(run("migrate", *inputs, "--yes", "--json"))["data"]
     assert snap() == original
     assert run("show", "nested/equal") == blob and run("show", "right") == b""
+    # Independently read one migrated entry with stock age.
+    vault = home / "vault"
+
+    def decrypt(name):
+        return cmd(["age", "-d", "-i", str(vault / "identity"), str(vault / name)])
+
+    catalog = json.loads(decrypt("catalog.age"))
+    records = catalog["Vaults"]["default"]["Revisions"].values()
+    obj = next(r["Fields"]["value"] for r in records if r["Name"] == "nested/equal")
+    assert decrypt(obj + ".age") == blob
     run("show", "shared", code=1)
     conflicts = [r for r in applied["entries"] if r["conflict"]]
     assert len(conflicts) == 2

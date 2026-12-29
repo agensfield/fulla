@@ -54,6 +54,7 @@ func (a *App) help(p invocation) {
 			a.line("  Use add, edit, move or remove. Put --vault and --yes on batch.")
 		case "run":
 			a.line("\n  -i ENTRY expands its --map settings. Repeat mappings as needed.")
+			a.line("  Pin a version with @ENTRY~REVISION::FIELD.")
 			a.line("  fulla run -i ci --file KEY_FILE=deploy::key -n")
 			a.line("  fulla run --env TOKEN=ci::token -- ./deploy")
 		case "add", "edit":
@@ -95,7 +96,7 @@ var usage = map[string]string{
 	"edit": "NAME[::FIELD]... [--stdin | --from-file PATH | --field-file KEY=PATH]",
 	"show": "NAME[::FIELD] | REF... --json", "run": "[-i ENTRY] [--env ENV=REF] [--file ENV=REF] [--fd N=REF] [--input REF] -- COMMAND ...",
 	"batch": "MANIFEST.json [--dry-run]", "move": "OLD NEW [OLD NEW ...]", "search": "TEXT [--tag TAG]", "remove": "NAME...", "info": "NAME | @ID",
-	"history restore": "NAME --revision ID", "resolve": "NAME --revision ID --heads ID,ID", "history list": "NAME",
+	"history restore": "NAME --revision ID", "resolve": "NAME --revision ID --heads ID,ID [--as NEW_NAME]", "history list": "NAME",
 }
 
 func relative(t time.Time) string {

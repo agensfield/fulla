@@ -259,7 +259,7 @@ func (v *Vault) Lookup(ref, revision string, deleted bool) (*Revision, error) {
 		}
 		found = chosen
 	} else if len(v.heads[found.Entry]) > 1 {
-		problem := fault.New("entry.conflict", "select a revision or resolve this conflict")
+		problem := fault.New("entry.conflict", "pin @ENTRY~REVISION or use resolve after history list")
 		problem.Details["heads"] = v.Expected(found.Entry)
 		return nil, problem
 	}

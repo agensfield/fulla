@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -166,7 +167,9 @@ func (a *App) change(p invocation, c *config.Resolved, s *store.Store, v *store.
 		if err != nil {
 			return nil, err
 		}
-		if p.Command == "resolve" && p.value("heads") != v.Expected(old.Entry) {
+		heads := strings.Split(p.value("heads"), ",")
+		slices.Sort(heads)
+		if p.Command == "resolve" && strings.Join(heads, ",") != v.Expected(old.Entry) {
 			e := fault.New("entry.stale", "review history and provide --heads with the current revision IDs")
 			e.Details["heads"] = v.Expected(old.Entry)
 			return nil, e
@@ -194,6 +197,13 @@ func (a *App) change(p invocation, c *config.Resolved, s *store.Store, v *store.
 	}
 	r := store.Fork(old)
 	switch p.Command {
+	case "resolve":
+		if p.has("as") {
+			r.Name = p.value("as")
+			if old.Deleted || strings.HasPrefix(r.Name, "@") || strings.Contains(r.Name, "::") {
+				return nil, fault.Usage("choose an unambiguous new name for a live revision")
+			}
+		}
 	case "history restore":
 		current, e := v.Lookup("@"+old.Entry, "", true)
 		if e != nil {

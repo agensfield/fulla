@@ -146,7 +146,7 @@ var options = map[string]string{
 	"backup export": "full recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags + " full",
 	"transfer export": "all recipient passphrase passphrase-fd output manifest", "transfer verify": recoveryFlags, "transfer import": recoveryFlags,
 	"init": "no-history dry-run", "add": writeOptions, "edit": writeOptions, "move": "dry-run", "remove": "dry-run", "batch": "dry-run",
-	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision heads dry-run",
+	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision heads as dry-run",
 	"search": "all-vaults tag service", "list": "all-vaults tag service", "info": "revision",
 	"run":    "env inject fd input file dry-run clean-env inherit",
 	"status": "", "doctor": "deep", "identity show": "", "vault list": "", "vault create": "no-history",
