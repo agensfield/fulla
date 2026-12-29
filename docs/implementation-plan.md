@@ -1,4 +1,7 @@
-# Implementation and acceptance plan
+# Prototype implementation and acceptance plan
+
+Historical plan for revision 1. See the [December amendment](product-spec.md)
+for the current direction before using this checklist.
 
 The canonical vault contract was approved on 2026-08-12, extended with scoped
 recovery on 2026-08-30, and authorized for implementation/publication on

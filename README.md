@@ -3,12 +3,13 @@
 A local-first secret custodian for humans, agents, and independent machines.
 
 Fulla is under implementation. It is not yet suitable for live credential
-cutover. The first preview will be v0.1.0 after the documented acceptance gates.
+cutover. The current prototype uses name-only union sync. It skips shared names and
+does not propagate deletions.
 
 One Go binary, exact-byte entries, explicit process injection, mutually pinned
 peer synchronization, encrypted history, and separately protected recovery.
 See [the product contract](docs/product-spec.md) and
-[implementation plan](docs/implementation-plan.md).
+[proposed revision model](docs/revision-design.md) for the redesign.
 
 ## Ancestry and license
 

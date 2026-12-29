@@ -1,10 +1,74 @@
 # Fulla Product Spec
 
-## Spec State
+## Revision 2 · December 29, 2026
 
-This is the canonical implementation contract for Fulla. Decisions under
-**Locked** are implementation constraints. Arda approved the complete contract
-on 2026-08-12; implementation begins in a fresh thread.
+This amendment records the decisions made during the redesign. It takes
+precedence over conflicting clauses in the August baseline below. The choice of
+history backend and the default vault policy remain open. The running prototype
+at `e24c95d` still implements the earlier model.
+
+### What a provisioned agent can do
+
+Find a credential among hundreds by name, description or intended use, then
+supply it to a program without reading the value into chat. Keep ordinary reads
+local and fast. Check the material being used. Reserve full inspection for
+migration, diagnostics and recovery. Give humans concise output and contextual
+help. Give automation structured results and prompt-free operations, including
+after a headless reboot. Report missing input, denied access and offline peers
+without waiting for a terminal.
+
+Support exact input from stdin, a file or an inherited descriptor. Accept a
+private file delivered by a tool such as T3 Code without printing its contents.
+Deliver values to children through selected environment variables, stdin,
+descriptors or private temporary files. Use direct exec for ordinary injection.
+A mode that owns cleanup may supervise the child. Preserve ordinary target
+process behavior without promising signal state from before Go startup.
+Programs running under the owning account and the chosen child remain trusted.
+
+### What travels
+
+Named vaults group secrets by participating machines. Each machine keeps its
+own identity. Two authorized peers can exchange changes in both directions
+over one connection initiated by either side. No central service, elected
+primary or agent host is required. A third member can receive an update through
+an intermediate member after the origin goes offline.
+
+Propagate adds, edits, renames and deletions. An unchanged offline copy must
+never revive a deleted item. Preserve both sides of concurrent edits, including
+edit versus deletion. Synchronize unrelated entries and let agents explicitly
+resolve conflicts. A dry run only describes the plan. It is optional. Routine
+approval (`--yes`) covers unambiguous changes including deletions, never a
+conflict choice or new trust. Support explicit sync, opportunistic sync after
+writes and configurable periodic sync. Offline writes succeed locally and
+report pending propagation separately.
+
+### What survives
+
+Migrate from Git and non-Git `pa` stores into a separate verified store. Preview
+the inventory, preserve exact values, surface divergent same-name entries, and
+leave sources and their Git history intact. Shell interoperability after
+migration and importing old Git history are outside the requirement.
+
+Keep ordinary age-readable ciphertext and support recovering an older or
+deleted value months later. History storage and replication policy remain
+undecided. Avoid complete snapshots on ordinary writes. An explicit no-history
+mode retains no automatic old values. Deletion knowledge needed for sync is
+distinct from retained values. Keep explicit disaster recovery and scoped
+recovery exports. Record durable evidence where trust or recovery depends on
+it. Use one small metadata layout, refuse incompatible writes, and require
+migration fixtures when a format actually changes.
+
+### Delivery
+
+Ship useful, clearly scoped previews. Keep tests that demonstrate consequential
+failures, including migration, offline convergence, secret delivery and restore.
+Target under 25 seconds for the normal uncached Go test suite on the development
+Mac. Measure expensive platform and interruption drills separately.
+
+## Historical baseline · August 2026
+
+The remaining sections describe revision 1, including its old release gates.
+See the [design proposal](revision-design.md) for questions still under review.
 
 ## Product Thesis
 
