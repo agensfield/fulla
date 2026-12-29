@@ -7,8 +7,8 @@ One Go binary runs on macOS and Linux, arm64 and amd64. An agent can find
 a credential, supply it to a process, and share changes with an authorized
 machine without placing the value in chat or relying on a central service.
 
-This is the target behavior. The prototype at `e24c95d` still uses the
-earlier model. Existing users of `pa` should keep their stores intact.
+This is the target behavior for the rewrite. See the [verification guide](implementation-plan.md)
+for current checks. Existing users of `pa` should keep their stores intact.
 
 ### Vaults, history and agent access
 

@@ -1,45 +1,48 @@
-# Fulla rewrite plan
+# Verifying the rewrite
 
-Target [spec revision 5](product-spec.md). The [storage sketch](revision-design.md)
-is a proposal. The [old plan](https://github.com/agensfield/fulla/blob/95737b4827ff60098c51fd35ab8a308b8dac2544/docs/implementation-plan.md)
-and [prototype acceptance index](acceptance-matrix.md) preserve the reasoning
-and evidence behind the current executable.
+Read the [product contract](product-spec.md), [storage model](revision-design.md)
+and [operator guide](operations.md). This is a development build. A local
+drill, a hosted check and a production rollout answer different questions.
 
-## 1. Replace the local core
+## Fast loop
 
-Use the prototype as a reference. Keep age interoperability, upstream
-notices, useful filesystem primitives and high-value black-box fixtures.
-Retire whole-store snapshots, speculative compatibility, generic human
-rendering and tests tied to the retired mechanisms.
+```sh
+go vet ./...
+go test -count=1 ./...
+go build -o dist/fulla .
+```
 
-Deliver one usable path through init, exact-byte and structured writes,
-discovery, multi-entry operations, injection preview, execution, edit, move,
-remove and restoration. A failed member of a local batch must not leave an
-unintended partial change. Test a long-running child while another writer
-edits. Measure uncached tests, process startup, reads, edits and retained
-bytes as the vault grows. Require an independent complexity review before
-freezing the layout. Reconsider SQLite if the catalog grows a database engine.
+Keep the uncached suite below 25 seconds on the development Mac. Keep tests
+that catch meaningful failures such as a lost concurrent write, partial
+batch, invalid membership or unrecoverable key transition.
 
-## 2. Prove migration and recovery
+## Disposable acceptance
 
-Use generated Git and non-Git pa stores with overlap and divergence.
-Reconcile them without changing the sources. Verify the complete inventory
-and exact bytes. Exercise scoped export, isolated verification, total loss,
-independent restore and identity rotation. Demonstrate a recovery path using
-standard age tools.
+```sh
+go test -race -count=1 ./...
+go build -o dist/sshd ./scripts/acceptance-sshd
+python3 scripts/acceptance-fleet.py dist/fulla dist/sshd
+python3 scripts/acceptance-pa.py dist/fulla /absolute/path/to/pa
+python3 scripts/acceptance-clipboard.py dist/fulla
+python3 scripts/acceptance-formula.py
+```
 
-## 3. Prove the fleet workflow
+Use OpenSSH, stock age, Git and the [pinned shell predecessor](https://github.com/ardasevinc/pa/tree/f75734b8775f72d5d2f9630c08c2b48bdb6d8104).
+The fleet drill uses loopback SSH and private forced commands. It exercises
+relay, sparse history, conflict resolution, rotation, removal and retry.
+The pa drill builds Git and non-Git fixtures, checks source preservation,
+reads migrated bytes with stock age and restores full and selected archives.
+The clipboard and formula fixtures are separate from a desktop install.
 
-Settle disputed membership changes before implementing trust propagation.
-Enroll three disposable machines over one-way routes. Relay a new credential
-after its author disconnects. Exercise edits, deletion, concurrent changes,
-resolution, reconnect, removal, stale restore and retry. Run from a headless
-service after reboot. Repeat the private-input and chained-command journey
-through actual agent tools. Verify terminal output at narrow widths too.
+## Before live adoption
 
-## 4. Qualify the preview
-
-Keep fast development checks separate from expensive operating-system,
-interruption and packaging drills. Verify native macOS and Linux behavior and
-four-platform builds. Publish limitations with the preview. Live credentials,
-peer changes and a production migration belong to a separate rollout.
+- Verify host startup after a reboot with the intended scheduler and SSH
+  setup. Repeat private file intake in the chosen agent host. Use synthetic
+  data first and verify diagnostics and cleanup.
+- Rehearse offline recovery from independently held media. Check all local
+  vaults, deleted history, scope and data freshness.
+- Measure the cost of edits and discovery as history grows. Repeat an
+  independent complexity review before freezing the format.
+- Review the security of the peer protocol and the release candidates.
+  Perform a separate rollout with an inventory, conflict decisions and a
+  rollback path. See [distribution](distribution.md) for packaging checks.
