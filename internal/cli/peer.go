@@ -212,12 +212,26 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 				continue
 			}
 			// Each peer gets a fresh committed snapshot, never a failed peer's staging.
-			current, e := store.Open(s.Dir)
-			if e != nil {
-				return nil, e
+			var result store.Exchange
+			var e error
+			for attempt := 0; attempt < 2; attempt++ {
+				current, err := store.Open(s.Dir)
+				if err != nil {
+					return nil, err
+				}
+				currentRoute, exists := current.Group(vault).Routes[alias]
+				if !exists || currentRoute.Fingerprint != route.Fingerprint {
+					current.Close()
+					e = fault.New("peer.changed", "route changed during sync")
+					break
+				}
+				result, e = contact(current, vault, alias, currentRoute, false, dry, p.has("history"))
+				current.Close()
+				var why *fault.Error
+				if !errors.As(e, &why) || (why.Code != "sync.busy" && why.Code != "store.changed") {
+					break
+				}
 			}
-			result, e := contact(current, vault, alias, route, false, dry, p.has("history"))
-			current.Close()
 			row := object{"vault": vault, "peer": alias, "state": result}
 			results = append(results, row)
 			applied = applied || result.Remote || result.Local || result.Uncertain

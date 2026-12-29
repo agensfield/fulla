@@ -123,6 +123,19 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     sync("a", "b")
     assert not sync("b", "c")["pull"]
     call("c", "show", "renamed", status=1)
+    deletion = api("a", "history", "list", "renamed")["revisions"][0]
+    call("a", "history", "restore", "renamed", "--revision", original, "-y")
+    late = api("a", "info", "renamed")["id"]
+    call("a", "remove", "renamed", "-y")
+    sync("a", "b")
+    api("a", "sync", "b", "--history", "-y")
+    timeline = api("b", "history", "list", "@" + late)["revisions"]
+    assert any(
+        r["revision"] == deletion["revision"]
+        and r["deleted"]
+        and r["name"] == "renamed"
+        for r in timeline
+    )
     call("a", "add", "renamed", "--stdin", data=b"new entry")
     assert not sync("a", "c")["conflicts"]
     assert not api("c", "info", "renamed")["conflict"]
@@ -150,8 +163,10 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     sync("a", "c")
     # B learns the retirement indirectly. Its old route still needs an explicit repin.
     sync("a", "b")
+    connect("c", "b", 1)
     call("b", "peer", "rotate", "c", "--expect-fingerprint", fp["c"])
     sync("b", "c")
+    connect("c", "b")
     call("a", "peer", "remove", "c", "-y")
     # Rotate before B learns the removal.
     call("a", "identity", "rotate", "-y")

@@ -185,7 +185,16 @@ func SyncDir(root *os.Root, name string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-func WriteNew(root *os.Root, name string, data []byte) (err error) {
+func WriteNew(root *os.Root, name string, data []byte) error {
+	if err := Stage(root, name, data); err != nil {
+		return err
+	}
+	return SyncDir(root, filepath.Dir(name))
+}
+
+// Stage writes and syncs a new private file. The caller must sync its
+// directory before publishing references to it.
+func Stage(root *os.Root, name string, data []byte) (err error) {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -196,7 +205,7 @@ func WriteNew(root *os.Root, name string, data []byte) (err error) {
 		_ = root.Remove(name)
 		return err
 	}
-	return SyncDir(root, filepath.Dir(name))
+	return nil
 }
 
 // Replace atomically updates an already-owned file. No-replace publication is
@@ -225,7 +234,7 @@ func replacePublished(root *os.Root, name string, data []byte, syncParent func(*
 		return false, fmt.Errorf("not a file: %s", name)
 	}
 	tmp := filepath.Join(filepath.Dir(name), ".fulla-stage-"+ID())
-	if err := WriteNew(root, tmp, data); err != nil {
+	if err := Stage(root, tmp, data); err != nil {
 		return false, err
 	}
 	defer root.Remove(tmp)

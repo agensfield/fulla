@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/ed25519"
 	"encoding/json"
-	"maps"
 	"slices"
 	"strings"
 
@@ -41,9 +40,10 @@ type Route struct {
 	Store        string `json:"store,omitempty"`
 }
 type Group struct {
-	Roster Roster
-	Routes map[string]Route
-	Accept string
+	Roster   Roster
+	Routes   map[string]Route
+	Accept   string
+	Approved []string // inbound replacement fingerprints independently confirmed here
 }
 type Roster struct {
 	Vault     string
@@ -51,11 +51,12 @@ type Roster struct {
 	Decisions []Decision
 }
 type change struct {
-	Vault   string
-	By      string
-	Subject Member
-	Remove  bool
-	Known   []string `json:",omitempty"`
+	Vault     string
+	By        string
+	Subject   Member
+	Remove    bool
+	Successor bool     `json:",omitempty"`
+	Known     []string `json:",omitempty"`
 }
 type Decision struct {
 	Change    change
@@ -74,6 +75,9 @@ func (s *Store) Group(name string) *Group {
 	return g
 }
 func (s *Store) Decide(g *Group, m Member, remove bool) error {
+	return s.decide(g, m, remove, false)
+}
+func (s *Store) decide(g *Group, m Member, remove, successor bool) error {
 	active, err := g.Roster.Active()
 	if err != nil {
 		return err
@@ -88,10 +92,12 @@ func (s *Store) Decide(g *Group, m Member, remove bool) error {
 		}
 		return nil
 	}
-	c := change{Vault: g.Roster.Vault, By: s.Fingerprint(), Subject: m, Remove: remove}
+	c := change{Vault: g.Roster.Vault, By: s.Fingerprint(), Subject: m, Remove: remove, Successor: successor}
 	if remove {
 		for _, d := range g.Roster.Decisions {
-			c.Known = append(c.Known, d.key())
+			if d.Change.By == fp {
+				c.Known = append(c.Known, d.key())
+			}
 		}
 		slices.Sort(c.Known)
 	}
@@ -158,17 +164,24 @@ func (r Roster) Active() (map[string]Member, error) {
 			break
 		}
 	}
-	// Do not let incompatible removals strand the last member. Reject the
-	// incoming set intact, before exchanging inventory or persisting anything.
-	for _, d := range r.Decisions {
-		c := d.Change
-		if c.Remove && (!allowed[c.By] || !authorized(d) || c.By == c.Subject.Fingerprint()) {
-			return nil, fault.New("peer.disputed_removal", "incompatible removals; local membership preserved")
+	// Retirements by established members stand even if they removed one
+	// another offline. A disputed introduction cannot authorize a removal.
+	for id := range members {
+		if !allowed[id] {
+			delete(members, id)
 		}
 	}
-	maps.DeleteFunc(members, func(k string, m Member) bool { return !allowed[k] || len(revoked[k]) > 0 })
+	for _, d := range r.Decisions {
+		c := d.Change
+		if c.Remove && allowed[c.By] {
+			if c.By == c.Subject.Fingerprint() {
+				return nil, bad
+			}
+			delete(members, c.Subject.Fingerprint())
+		}
+	}
 	if len(members) == 0 {
-		return nil, bad
+		return nil, fault.New("peer.disputed_removal", "incompatible removals would empty vault membership")
 	}
 	return members, nil
 }
@@ -226,20 +239,17 @@ func (s *Store) Pending(name string) []string {
 	return out
 }
 
-// A replacement is introduced by its predecessor and retires it. An ordinary
-// independent grant cannot silently replace a saved SSH route.
-func (r Roster) replaces(fp string) string {
+// A signed succession does not repin a local route or approve inbound use.
+func (r Roster) replacement(fp string) bool {
 	for _, d := range r.Decisions {
-		c := d.Change
-		if !c.Remove || c.By != fp {
-			continue
-		}
-		old := c.Subject.Fingerprint()
-		for _, grant := range r.Decisions {
-			if !grant.Change.Remove && grant.Change.By == old && grant.Change.Subject.Fingerprint() == fp {
-				return old
-			}
+		if d.Change.Successor && d.Change.Subject.Fingerprint() == fp {
+			return true
 		}
 	}
-	return ""
+	return false
+}
+func (g *Group) approve(fp string) {
+	if g.Roster.replacement(fp) && !slices.Contains(g.Approved, fp) {
+		g.Approved = append(g.Approved, fp)
+	}
 }

@@ -241,24 +241,27 @@ func (s *Store) Value(id string) ([]byte, error) {
 	return crypt.Decrypt(b, []age.Identity{s.Key})
 }
 func (s *Store) flush() error {
+	if len(s.pending) == 0 {
+		return nil
+	}
 	for id, data := range s.pending {
-		if err := securefs.WriteNew(s.root, id+".age", data); err != nil {
+		if err := securefs.Stage(s.root, id+".age", data); err != nil {
 			return err
 		}
 	}
-	return nil
+	return securefs.SyncDir(s.root, ".")
 }
 
 // Optimistic readers never hold a lock across input, SSH or a child process.
 // Writers recheck the encrypted snapshot under a crash-released directory lock.
 func (s *Store) Commit() error {
-	return s.commit(nil, nil, nil)
+	return s.commit(nil, nil)
 }
 
 // Replay only disjoint edits. Their exact input has already been read and
 // encrypted once. A concurrent edit of the same entry requires a new decision.
 func (s *Store) CommitEntries(v *Vault, edits []*Revision) error {
-	return s.commit(nil, nil, func() error {
+	return s.commit(nil, func() error {
 		old := s.Key.Recipient().String()
 		if err := s.load(); err != nil {
 			return err
@@ -294,7 +297,7 @@ func (s *Store) CommitEntries(v *Vault, edits []*Revision) error {
 	})
 }
 func changed() error { return fault.New("store.changed", "store changed; re-read before retrying") }
-func (s *Store) commit(obsolete map[string]bool, previous *age.X25519Identity, reload func() error) error {
+func (s *Store) commit(previous *age.X25519Identity, reload func() error) error {
 
 	dir, err := s.root.Open(".")
 	if err != nil {
@@ -330,9 +333,7 @@ func (s *Store) commit(obsolete map[string]bool, previous *age.X25519Identity, r
 			return err
 		}
 	}
-	if obsolete == nil {
-		obsolete = s.dropHistory()
-	}
+	obsolete := s.dropHistory()
 	data, err := s.encode()
 	if err != nil {
 		return err
@@ -354,17 +355,24 @@ func (s *Store) commit(obsolete map[string]bool, previous *age.X25519Identity, r
 			return fault.Applied("catalog published but directory sync failed", s.Device)
 		}
 	}
-	if published && (previous != nil || s.Transition) {
+	if !published {
+		return err
+	}
+	if previous != nil || s.Transition {
+		// Leave both keys available until obsolete objects are gone. A retry
+		// can recover the set from the active catalog after a crash.
+		if err = s.cleanRotation(); err != nil {
+			return fault.Applied("identity cleanup pending; run identity finalize", s.Device)
+		}
 		if err = securefs.Replace(s.root, "identity", []byte(s.Key.String()+"\n")); err != nil {
 			return fault.Applied("active catalog verified; identity cleanup pending", s.Device)
 		}
 		s.Transition = false
+		return nil
 	}
-	if published {
-		for id := range obsolete {
-			if err := s.root.Remove(id + ".age"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fault.Applied("catalog published but retired value cleanup failed", s.Device)
-			}
+	for id := range obsolete {
+		if err := s.root.Remove(id + ".age"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fault.Applied("catalog published but retired value cleanup failed", s.Device)
 		}
 	}
 	return err

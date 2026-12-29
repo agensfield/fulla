@@ -2,8 +2,11 @@ package store
 
 import (
 	"bytes"
+	"io/fs"
+	"strings"
 
 	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/securefs"
 )
 
 // Rotate re-encrypts each distinct retained object exactly once. History
@@ -17,7 +20,6 @@ func (s *Store) Rotate() error {
 		return err
 	}
 	old := s.Key
-	retired := map[string]bool{}
 	changed := map[string]string{}
 	for _, v := range s.Vaults {
 		for _, r := range v.Revisions {
@@ -39,7 +41,6 @@ func (s *Store) Rotate() error {
 						return fault.New("identity.invalid", "could not verify replacement ciphertext")
 					}
 					changed[id] = replacement
-					retired[id] = true
 				}
 				r.Fields[f] = changed[id]
 			}
@@ -52,7 +53,7 @@ func (s *Store) Rotate() error {
 		}
 		// Preserve membership proof even if the next SSH session must be
 		// initiated by this machine. Both decisions publish with the catalog.
-		if err = s.Decide(g, next.Member(), false); err != nil {
+		if err = s.decide(g, next.Member(), false, true); err != nil {
 			return err
 		}
 		if err = next.Decide(g, s.Member(), true); err != nil {
@@ -63,5 +64,30 @@ func (s *Store) Rotate() error {
 	s.pending = next.pending
 	s.Key = next.Key
 	s.Signing = next.Signing
-	return s.commit(retired, old, nil)
+	return s.commit(old, nil)
+}
+
+// Only Fulla object filenames are eligible, under the writer lock.
+func (s *Store) cleanRotation() error {
+	live := map[string]bool{}
+	for _, v := range s.Vaults {
+		for _, r := range v.Revisions {
+			for _, id := range r.Fields {
+				live[id] = true
+			}
+		}
+	}
+	entries, err := fs.ReadDir(s.root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".age")
+		if ok && entry.Type().IsRegular() && validID(id) && !live[id] {
+			if err = s.root.Remove(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return securefs.SyncDir(s.root, ".")
 }

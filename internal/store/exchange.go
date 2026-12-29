@@ -180,19 +180,18 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	if joining {
 		g.Roster = offered
 		v.ID = offered.Vault
-		g.Accept = ""
 	} else if e = g.Roster.Merge(offered); e != nil {
 		return e
 	}
 	if e = check(g, s.Fingerprint(), fp); e != nil {
 		return e
 	}
-	if !joining && !members[fp].valid() && g.Roster.replaces(fp) != "" && g.Accept != fp {
-		return untrusted()
-	}
 	accepted := g.Accept == fp
 	if accepted {
+		g.approve(fp)
 		g.Accept = ""
+	} else if g.Roster.replacement(fp) && !slices.Contains(g.Approved, fp) {
+		return untrusted()
 	}
 	if e = c.send(g.Roster); e != nil {
 		return e
@@ -300,6 +299,7 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 		}
 	}
 	if enroll {
+		g.approve(fp)
 		g.Routes[alias] = route
 	}
 	changed := enroll || before != len(g.Roster.Decisions)
@@ -337,6 +337,11 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	}
 	var ack receipt
 	if e = c.recv(&ack); e != nil || !ack.OK {
+		var why *fault.Error
+		if errors.As(e, &why) && why.Code == "sync.busy" {
+			result.Uncertain = false
+			return result, e
+		}
 		if !dry {
 			return result, partial(result)
 		}
@@ -377,10 +382,13 @@ func (v *Vault) inventory(history bool) *Vault {
 	out.Revisions = maps.Clone(v.Revisions)
 	for id, r := range out.Revisions {
 		if !v.IsHead(r) && !history {
-			out.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted, Retained: len(r.Fields) > 0}
+			out.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted, Retained: len(r.Fields) > 0 || (r.Deleted && r.Name != "")}
 		}
 	}
 	return &out
+}
+func hasHistory(r *Revision) bool {
+	return r != nil && (r.Retained || len(r.Fields) > 0 || r.Deleted && r.Name != "")
 }
 func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, Exchange, error) {
 	result := Exchange{Push: []Change{}, Pull: []Change{}, Conflicts: []string{}}
@@ -434,10 +442,10 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 			continue
 		}
 		ours, theirs := local.Revisions[id], remote.Revisions[id]
-		if sendHistory && !remote.NoHistory && ours != nil && len(ours.Fields) > 0 && (theirs == nil || (!theirs.Retained && len(theirs.Fields) == 0)) {
+		if sendHistory && !remote.NoHistory && hasHistory(ours) && !hasHistory(theirs) {
 			result.Push = append(result.Push, Change{"history", ours.Name, id})
 		}
-		if receiveHistory && !local.NoHistory && theirs != nil && len(theirs.Fields) > 0 && (ours == nil || len(ours.Fields) == 0) {
+		if receiveHistory && !local.NoHistory && hasHistory(theirs) && !hasHistory(ours) {
 
 			if err := theirs.Validate(); err != nil {
 				return nil, result, err
@@ -445,7 +453,7 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 			merged.Revisions[id] = Fork(theirs)
 			result.Pull = append(result.Pull, Change{"history", theirs.Name, id})
 		} else if ours == nil {
-			merged.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents}
+			merged.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted}
 		}
 	}
 	return &merged, result, nil

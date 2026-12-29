@@ -120,6 +120,23 @@ func TestMembershipConvergesAcrossConcurrentRemoval(t *testing.T) {
 		}
 		slices.Reverse(g.Roster.Decisions)
 	}
+	// The retiring member was independently removed while rotating offline.
+	g.Roster = branch
+	decide(a, x, false)
+	common := g.Roster
+	common.Decisions = slices.Clone(common.Decisions)
+	decide(x, d, false)
+	decide(d, x, true)
+	rotation := g.Roster
+	g.Roster = common
+	decide(b, x, true)
+	if err := g.Roster.Merge(rotation); err != nil {
+		t.Fatal(err)
+	}
+	active, err := g.Roster.Active()
+	if err != nil || len(active) != 2 || active[d.Fingerprint()].valid() || active[x.Fingerprint()].valid() {
+		t.Fatal("disputed successor retained authority")
+	}
 	// Mutually unaware removals cannot be combined into an empty live roster.
 	g.Roster = branch
 	decide(a, b, true)
@@ -150,5 +167,65 @@ func TestCycleRejected(t *testing.T) {
 	a.Parents = []string{b.ID}
 	if v.Index() == nil {
 		t.Fatal("cyclic ancestry hid an entry")
+	}
+}
+
+func TestInterruptedRotation(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "vault")
+	if err = Create(dir, func(s *Store) error {
+		r := Fork(nil)
+		r.Name = "fixture"
+		id, e := s.Put([]byte("original"))
+		if e != nil {
+			return e
+		}
+		r.Fields["value"] = id
+		return s.Vaults["default"].Append(r, s.Device)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Store {
+		s, e := Open(dir)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+	before := open()
+	key := before.Key.String()
+	old := before.Vaults["default"].Heads(false)[0].Fields["value"] + ".age"
+	data, err := os.ReadFile(filepath.Join(dir, old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = before.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate a crash after catalog publication but before retiring the old key.
+	if err = os.WriteFile(filepath.Join(dir, old), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "identity"), []byte(key+"\n"+before.Key.String()+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pending := open()
+	if !pending.Transition {
+		t.Fatal("missing transition")
+	}
+	if err = pending.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	active := open()
+	value, err := active.Value(active.Vaults["default"].Heads(false)[0].Fields["value"])
+	if err != nil || string(value) != "original" || active.Transition {
+		t.Fatal("failed to finalize")
+	}
+	if _, err = os.Stat(filepath.Join(dir, old)); !os.IsNotExist(err) {
+		t.Fatal("retired ciphertext remains")
 	}
 }
