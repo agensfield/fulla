@@ -2,11 +2,14 @@ package store
 
 import (
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/agensfield/fulla/internal/fault"
 )
@@ -227,5 +230,71 @@ func TestInterruptedRotation(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(dir, old)); !os.IsNotExist(err) {
 		t.Fatal("retired ciphertext remains")
+	}
+}
+
+// Drop the first reply after the receiver publishes. The sender cannot tell
+// whether its request committed. A retry must converge without a second grant.
+type dropAfterCommit struct {
+	io.Writer
+	receiver *Store
+	prior    [32]byte
+}
+
+func (w dropAfterCommit) Write(b []byte) (int, error) {
+	if w.receiver.base != w.prior {
+		return 0, io.ErrClosedPipe
+	}
+	return w.Writer.Write(b)
+}
+func TestLostEnrollmentReply(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err = Create(filepath.Join(root, name), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(name string) *Store {
+		s, e := Open(filepath.Join(root, name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+	a, b := open("a"), open("b")
+	b.Group("default").Accept = a.Fingerprint()
+	if err = b.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	route := Route{Host: "fixture", Fingerprint: b.Fingerprint()}
+	for _, drop := range []bool{true, false} {
+		sender, receiver := open("a"), open("b")
+		client, server := net.Pipe()
+		_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+		var reply io.Writer = server
+		if drop {
+			reply = dropAfterCommit{server, receiver, receiver.base}
+		}
+		done := make(chan error, 1)
+		go func() { done <- receiver.Serve(server, reply); server.Close() }()
+		state, e := sender.ExchangeWith(client, client, "default", "b", route, true, false, false)
+		client.Close()
+		remoteErr := <-done
+		if drop {
+			if e == nil || !state.Uncertain || remoteErr == nil {
+				t.Fatal("lost reply reported as success")
+			}
+		} else if e != nil || remoteErr != nil {
+			t.Fatalf("retry failed: %v / %v", e, remoteErr)
+		}
+	}
+	for _, name := range []string{"a", "b"} {
+		if len(open(name).Group("default").Roster.Decisions) != 1 {
+			t.Fatal("duplicate or missing enrollment")
+		}
 	}
 }

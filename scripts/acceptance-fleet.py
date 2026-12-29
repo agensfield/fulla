@@ -105,9 +105,28 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     call("b", "show", "service", status=1)
     sync("a", "b")
     assert call("b", "show", "service") == b"binary\x00\xff"
+    delivery = root / "delivery"
+    delivery.write_bytes(os.urandom(23))
+    call("a", "add", "deploy", "--from-file", str(delivery))
+    token_id = api("a", "info", "deploy")["id"]
+    sync("a", "b")
     enroll("b", "c")
     sync("b", "c")
     assert call("c", "show", "service") == b"binary\x00\xff"
+    call("c", "move", "deploy", "ci/deploy")
+    call(
+        "c",
+        "run",
+        "--fd",
+        "3=@" + token_id,
+        "--input",
+        "service",
+        "--",
+        sys.executable,
+        "-c",
+        r'from pathlib import Path; import os,sys; assert os.read(3,1024)==Path(sys.argv[1]).read_bytes() and sys.stdin.buffer.read()==b"binary\x00\xff"',
+        str(delivery),
+    )
     original = api("a", "history", "list", "service")["revisions"][-1]["revision"]
     call("c", "show", "service", "--revision", original, status=1)
     sync("a", "b")
@@ -146,6 +165,17 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     call("c", "remove", "other", "-y")
     assert sync("a", "c")["conflicts"]
     call("a", "show", "other", status=1)
+    entry = api("a", "history", "list", "other")["revisions"][0]["id"]
+    call(
+        "a",
+        "run",
+        "--env",
+        "CHOICE=@" + entry + "~" + choice,
+        "--",
+        "sh",
+        "-ec",
+        'test "$CHOICE" = new',
+    )
     heads = api("c", "history", "list", "other")["revisions"][0]["heads"]
     call(
         "c", "resolve", "other", "--revision", choice, "--heads", choice, "-y", status=1
