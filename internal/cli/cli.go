@@ -60,6 +60,9 @@ func (a *App) Main(args []string) (status int) {
 	}
 	p, err := parse(args)
 	machine := p.has("json")
+	if machine {
+		a.color = false
+	}
 	if err != nil {
 		for _, arg := range args {
 			if arg == "--" {

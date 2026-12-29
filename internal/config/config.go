@@ -56,7 +56,7 @@ func Resolve(flags Flags, getenv func(string) string) (*Resolved, error) {
 	if getenv("XDG_CONFIG_HOME") != "" {
 		c.Sources["config"] = "XDG_CONFIG_HOME"
 	}
-	for _, key := range []string{"editor", "generation.length", "generation.alphabet", "clipboard.clear_after", "run.inherit"} {
+	for _, key := range []string{"sync_after_write", "editor", "generation.length", "generation.alphabet", "clipboard.clear_after", "run.inherit"} {
 		c.Sources[key] = "default"
 	}
 	if p := getenv("FULLA_CONFIG"); p != "" {
@@ -113,7 +113,7 @@ func Resolve(flags Flags, getenv func(string) string) (*Resolved, error) {
 		if err := toml.Unmarshal(data, &declared); err != nil {
 			return nil, fault.New("config.invalid", "cannot inspect configuration settings")
 		}
-		for _, key := range []string{"editor", "generation.length", "generation.alphabet", "clipboard.clear_after", "run.inherit"} {
+		for _, key := range []string{"sync_after_write", "editor", "generation.length", "generation.alphabet", "clipboard.clear_after", "run.inherit"} {
 			if declaredSetting(declared, key) {
 				c.Sources[key] = "config"
 			}

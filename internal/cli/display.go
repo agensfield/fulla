@@ -36,10 +36,37 @@ func (a *App) help(p invocation) {
 		}
 		a.line("fulla %s  %s", p.Command, usage[p.Command])
 		if flags := options[p.Command]; flags != "" {
-			a.line("  --%s", strings.Join(strings.Fields(flags), "  --"))
+			line := ""
+			for _, opt := range strings.Fields(flags) {
+				if len(line)+len(opt)+4 > a.width && line != "" {
+					a.line("%s", line)
+					line = ""
+				}
+				line += "  --" + opt
+			}
+			a.line("%s", line)
+		}
+		switch p.Command {
+		case "batch":
+			a.line("\n  Supply a JSON array of argument arrays, one operation per row.")
+			a.line(`  [["add","ci/key","--from-file","./key"],`)
+			a.line(`   ["move","ci/key","ci/deploy"]]`)
+			a.line("  Use add, edit, move or remove. Put --vault and --yes on batch.")
+		case "run":
+			a.line("\n  -i ENTRY expands its --map settings. Repeat mappings as needed.")
+			a.line("  fulla run -i ci --file KEY_FILE=deploy::key -n")
+			a.line("  fulla run --env TOKEN=ci::token -- ./deploy")
+		case "add", "edit":
+			a.line("\n  Provide one file or descriptor per entry, or name fields on one entry.")
+			a.line("  fulla add ci --field-file user=./user --field-fd token=3 --map TOKEN=token")
+		case "sync":
+			a.line("\n  -n previews both directions. -y applies changes including deletions.")
+			a.line("  --history also sends retained values to one named peer.")
+		case "resolve":
+			a.line("\n  Copy heads and the chosen revision from history list NAME --json.")
 		}
 	} else {
-		a.line("\n  %s    init  add  edit  show  copy  list  search  info", a.ink(80, "daily"))
+		a.line("\n  %s     init  add  edit  show  copy  list  search  info", a.ink(80, "daily"))
 		a.line("  %s    move  remove  batch  history  resolve  run", a.ink(80, "change"))
 		a.line("  %s    vault  identity  peer  sync  status  doctor", a.ink(80, "fleet"))
 		a.line("  %s    migrate  backup  transfer  completion  version", a.ink(80, "tools"))
@@ -49,6 +76,21 @@ func (a *App) help(p invocation) {
 }
 
 var usage = map[string]string{
+	"init": "[--no-history] [--yes]", "copy": "REF [--clear-after DURATION]", "list": "[TEXT...] [--all-vaults]",
+	"vault create": "NAME [--no-history]", "completion": "bash | zsh | fish",
+	"identity rotate": "--yes", "history show": "NAME --revision ID",
+	"sync":     "[PEER] [--dry-run | --yes] [--history]",
+	"peer add": "ALIAS [--host SSH_HOST] --expect-fingerprint SHA256:…", "peer show": "ALIAS",
+	"peer rotate": "ALIAS --expect-fingerprint SHA256:…", "peer accept": "--expect-fingerprint SHA256:…",
+	"peer remove":     "ALIAS | FINGERPRINT --yes",
+	"migrate":         "--source LABEL=PA_DIR [--source LABEL=PA_DIR ...] [--dry-run | --yes]",
+	"backup export":   "--output FILE (--recipient RECIPIENT | --passphrase)",
+	"backup restore":  "ARCHIVE (--identity FILE | --passphrase) --store NEW_DIR --yes",
+	"backup verify":   "ARCHIVE (--identity FILE | --passphrase)",
+	"transfer export": "NAME... --output FILE (--recipient RECIPIENT | --passphrase)",
+	"transfer import": "ARCHIVE [--identity FILE | --passphrase] --yes",
+	"transfer verify": "ARCHIVE (--identity FILE | --passphrase)",
+
 	"add":  "NAME... [--stdin | --generate | --from-file PATH | --field-file KEY=PATH] [--map ENV=KEY]",
 	"edit": "NAME[::FIELD]... [--stdin | --from-file PATH | --field-file KEY=PATH]",
 	"show": "NAME[::FIELD] | REF... --json", "run": "[-i ENTRY] [--env ENV=REF] [--file ENV=REF] [--fd N=REF] [--input REF] -- COMMAND ...",
@@ -70,7 +112,7 @@ func relative(t time.Time) string {
 	}
 }
 func metadata(v *store.Vault, r *store.Revision) object {
-	return object{"heads": v.Expected(r.Entry), "id": r.Entry, "short_id": v.Short(r.Entry), "name": r.Name, "revision": r.ID, "parents": r.Parents, "device": r.Device, "updated": r.Time, "description": r.Description, "service": r.Service, "tags": r.Tags, "fields": slices.Sorted(maps.Keys(r.Fields)), "env": r.Env, "deleted": r.Deleted, "conflict": v.Conflict(r)}
+	return object{"heads": v.Expected(r.Entry), "id": r.Entry, "short_id": v.Short(r.Entry), "name": r.Name, "revision": r.ID, "current": v.IsHead(r), "available": len(r.Fields) > 0, "parents": r.Parents, "device": r.Device, "updated": r.Time, "description": r.Description, "service": r.Service, "tags": r.Tags, "fields": slices.Sorted(maps.Keys(r.Fields)), "env": r.Env, "deleted": r.Deleted, "conflict": v.Conflict(r)}
 }
 func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string) (any, error) {
 	if p.Command == "info" || strings.HasPrefix(p.Command, "history") {
@@ -89,13 +131,20 @@ func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string
 			for _, r := range rs {
 				rows = append(rows, metadata(v, r))
 				suffix := ""
+				if !v.IsHead(r) && !r.Deleted && len(r.Fields) == 0 {
+					suffix = " unavailable"
+				}
 				if v.IsHead(r) {
 					suffix = " current"
 				}
 				if r.Deleted {
 					suffix += " removed"
 				}
-				a.line("%s  %s  %s%s", a.ink(80, r.ID[:10]), relative(r.Time), r.Name, suffix)
+				when := " "
+				if !r.Time.IsZero() {
+					when = relative(r.Time)
+				}
+				a.line("%s  %s  %s%s", a.ink(80, r.ID[:10]), when, r.Name, suffix)
 			}
 			return object{"revisions": rows}, nil
 		}
@@ -193,11 +242,16 @@ func (a *App) show(p invocation, s *store.Store, v *store.Vault) (any, error) {
 		return nil, fault.Usage("show requires one reference or --json for multiple")
 	}
 	out := []object{}
+	chosen := map[string]string{}
 	for _, ref := range p.Args {
 		r, f, err := v.Select(ref, p.value("revision"))
 		if err != nil {
 			return nil, err
 		}
+		if id := chosen[r.Entry]; id != "" && id != r.ID {
+			return nil, fault.Usage("all fields of an entry must use one revision")
+		}
+		chosen[r.Entry] = r.ID
 		value, err := s.Value(r.Fields[f])
 		if err != nil {
 			return nil, err
