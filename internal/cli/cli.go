@@ -227,14 +227,14 @@ func (a *App) dispatch(p invocation) (any, error) {
 		if len(p.Args) > 0 || p.has("vault") {
 			return nil, fault.Usage("identity rotate affects the entire store")
 		}
-		if err := a.confirm(p, "Re-encrypt all history and require peer re-enrollment? [y/N] "); err != nil {
+		if err := a.confirm(p, "Re-encrypt all history and require approval of the new fingerprint? [y/N] "); err != nil {
 			return nil, err
 		}
 		old := s.Fingerprint()
 		if err = s.Rotate(); err != nil {
 			return nil, err
 		}
-		a.line("Identity rotated. Re-enroll peers. Credentials themselves are unchanged.\n%s", s.Fingerprint())
+		a.line("Identity rotated. Approve the new fingerprint on peers. Credentials themselves are unchanged.\n%s", s.Fingerprint())
 		return object{"previous": old, "fingerprint": s.Fingerprint(), "recipient": s.Key.Recipient().String()}, nil
 	case "remote serve":
 		if len(p.Args) > 0 || p.has("json") {
@@ -266,6 +266,11 @@ func (a *App) dispatch(p invocation) (any, error) {
 		if p.Command == "identity show" {
 			a.line("%s\n%s", s.Key.Recipient(), s.Fingerprint())
 			return object{"device": s.Device, "recipient": s.Key.Recipient().String(), "fingerprint": s.Fingerprint()}, nil
+		}
+		if p.Command == "doctor" {
+			if err := s.CheckFiles(); err != nil {
+				return nil, err
+			}
 		}
 		count := len(v.Heads(false))
 		conflicts := 0

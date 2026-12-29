@@ -18,6 +18,8 @@ type Vault struct {
 	NoHistory bool
 	Revisions map[string]*Revision
 	heads     map[string][]*Revision
+	names     map[string]int
+	prefixes  map[string]int
 }
 type Revision struct {
 	Retained    bool `json:"retained,omitempty"` // inventory-only marker for locally retained history
@@ -106,6 +108,7 @@ func (v *Vault) Index() error {
 		}
 	}
 	v.heads = map[string][]*Revision{}
+	v.names, v.prefixes = nil, nil
 	for id, r := range v.Revisions {
 		if children[id] == 0 {
 			queue = append(queue, id)
@@ -158,16 +161,31 @@ func (v *Vault) Conflict(r *Revision) bool {
 	if len(v.heads[r.Entry]) > 1 {
 		return true
 	}
-	for _, rs := range v.heads {
-		for _, o := range rs {
-			if !o.Deleted && o.Name == r.Name && o.Entry != r.Entry {
-				return true
+	if r.Deleted || !v.IsHead(r) {
+		return false
+	}
+	if v.names == nil {
+		v.names = make(map[string]int, len(v.heads))
+		for _, rs := range v.heads {
+			for _, head := range rs {
+				if !head.Deleted {
+					v.names[head.Name]++
+				}
 			}
 		}
 	}
-	return false
+	return v.names[r.Name] > 1
 }
 func (v *Vault) Short(entry string) string {
+	if v.prefixes == nil {
+		v.prefixes = make(map[string]int, len(v.heads))
+		for id := range v.heads {
+			v.prefixes[id[:8]]++
+		}
+	}
+	if v.prefixes[entry[:8]] == 1 {
+		return "@" + entry[:8]
+	}
 	n := 8
 	for other := range v.heads {
 		if other != entry {
@@ -183,6 +201,18 @@ func (v *Vault) Lookup(ref, revision string, deleted bool) (*Revision, error) {
 	if byID && len(ref) < 9 {
 		return nil, fault.Usage("use at least eight ID characters")
 	}
+	// A reused name addresses the live credential. Deleted predecessors
+	// remain available by permanent ID or explicit revision.
+	if !byID && deleted && revision == "" {
+		for _, rs := range v.heads {
+			for _, r := range rs {
+				if !r.Deleted && r.Name == ref {
+					deleted = false
+					break
+				}
+			}
+		}
+	}
 	var found *Revision
 	for id, rs := range v.heads {
 		for _, r := range rs {
@@ -192,6 +222,18 @@ func (v *Vault) Lookup(ref, revision string, deleted bool) (*Revision, error) {
 			}
 			if !match {
 				continue
+			}
+			if !byID && revision != "" && deleted {
+				matches := false
+				for rid, version := range v.Revisions {
+					if version.Entry == id && strings.HasPrefix(rid, revision) {
+						matches = true
+						break
+					}
+				}
+				if !matches {
+					continue
+				}
 			}
 			if found != nil && found.Entry != id {
 				return nil, fault.New("entry.ambiguous", "use a longer or explicit entry ID")
@@ -327,6 +369,7 @@ func (v *Vault) Append(r *Revision, device string) error {
 	slices.Sort(r.Parents)
 	v.Revisions[r.ID] = r
 	v.heads[r.Entry] = []*Revision{r}
+	v.names, v.prefixes = nil, nil
 	return nil
 }
 

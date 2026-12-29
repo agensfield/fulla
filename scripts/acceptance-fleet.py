@@ -123,6 +123,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     sync("a", "b")
     assert not sync("b", "c")["pull"]
     call("c", "show", "renamed", status=1)
+    call("a", "add", "renamed", "--stdin", data=b"new entry")
+    assert not sync("a", "c")["conflicts"]
+    assert not api("c", "info", "renamed")["conflict"]
     call("a", "add", "other", "--stdin", data=b"base")
     sync("a", "c")
     call("a", "edit", "other", "--stdin", data=b"new")
@@ -145,10 +148,37 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     fp["c"] = api("c", "identity", "show")["fingerprint"]
     call("a", "peer", "rotate", "c", "--expect-fingerprint", fp["c"])
     sync("a", "c")
+    # B learns the retirement indirectly. Its old route still needs an explicit repin.
+    sync("a", "b")
+    call("b", "peer", "rotate", "c", "--expect-fingerprint", fp["c"])
+    sync("b", "c")
     call("a", "peer", "remove", "c", "-y")
+    # Rotate before B learns the removal.
+    call("a", "identity", "rotate", "-y")
+    fp["a"] = api("a", "identity", "show")["fingerprint"]
+    call("b", "peer", "accept", "--expect-fingerprint", fp["a"])
     sync("a", "b")
     assert fp["c"] not in api("b", "peer", "list")["members"]
     call("b", "sync", "c", "-y", status=1)
+    # A can dial B. B has no return route to A.
+    call("a", "identity", "rotate", "-y")
+    fp["a"] = api("a", "identity", "show")["fingerprint"]
+    call("a", "sync", "b", "-y", status=1)
+    call("b", "peer", "accept", "--expect-fingerprint", fp["a"])
+    sync("a", "b")
+    call("a", "identity", "rotate", "-y")
+    call("b", "identity", "rotate", "-y")
+    for host in ["a", "b"]:
+        fp[host] = api(host, "identity", "show")["fingerprint"]
+    call("b", "peer", "accept", "--expect-fingerprint", fp["a"])
+    call("a", "peer", "rotate", "b", "--expect-fingerprint", fp["b"])
+    sync("a", "b")
+    cfg = root / "on-write.toml"
+    cfg.write_text("sync_after_write = true\n")
+    call(
+        "a", "add", "rejoined", "--config", str(cfg), "--stdin", data=b"after-rotation"
+    )
+    assert call("b", "show", "rejoined") == b"after-rotation"
     print(
         "passed: enrollment, preview, relay, current-only join, rename, delete, conflict, retry, rotation, removal"
     )

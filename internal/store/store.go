@@ -286,6 +286,7 @@ func (s *Store) CommitEntries(v *Vault, edits []*Revision) error {
 				}
 				current.Revisions[r.ID] = r
 				current.heads[r.Entry] = []*Revision{r}
+				current.names, current.prefixes = nil, nil
 			}
 			return nil
 		}
@@ -401,4 +402,26 @@ func (s *Store) dropHistory() map[string]bool {
 		}
 	}
 	return obsolete
+}
+
+// CheckFiles is intentionally reserved for doctor. Ordinary reads never
+// walk unrelated entries or historical ciphertext.
+func (s *Store) CheckFiles() error {
+	if securefs.ValidateTree(s.root) != nil {
+		return fault.New("store.unsafe", "check store paths, modes and ownership")
+	}
+	for _, v := range s.Vaults {
+		for _, r := range v.Revisions {
+			for _, id := range r.Fields {
+				if !validID(id) {
+					return fault.New("catalog.invalid", "invalid field reference")
+				}
+				info, err := s.root.Lstat(id + ".age")
+				if err != nil || !info.Mode().IsRegular() {
+					return fault.New("entry.unreadable", "missing ciphertext")
+				}
+			}
+		}
+	}
+	return nil
 }
