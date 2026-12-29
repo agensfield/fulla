@@ -23,8 +23,8 @@ func words(names string) map[string]bool {
 	return m
 }
 
-var booleanFlags = words("passphrase json non-interactive yes help version stdin generate dry-run no-history deep clean-env no-clear all-vaults all full history")
-var valueFlags = words("as store config vault from-fd from-file length alphabet env inherit clear-after recipient identity output manifest passphrase-fd expect-fingerprint host remote-store remote-binary ssh-config heads revision tag service description map field-file field-fd inject fd file input source")
+var booleanFlags = words("skill sync passphrase json non-interactive yes help version stdin generate dry-run no-history deep clean-env no-clear all-vaults all history")
+var valueFlags = words("limit as store config vault from-fd from-file length alphabet env inherit clear-after recipient identity output manifest passphrase-fd expect-fingerprint host remote-store remote-binary ssh-config heads revision tag service description map field-file field-fd inject fd file input source")
 var repeat = words("env inherit recipient tag map field-file field-fd inject fd file source from-file from-fd")
 var short = map[string]string{"-h": "--help", "-v": "--version", "-i": "--inject", "-y": "--yes", "-n": "--dry-run", "-j": "--json"}
 
@@ -75,6 +75,10 @@ func parse(args []string) (invocation, error) {
 		} else {
 			p.Args = append(p.Args, a)
 		}
+	}
+	if p.Command == "sync" && len(p.Args) == 1 && p.Args[0] == "status" && !p.has("yes") && !p.has("dry-run") && !p.has("history") {
+		p.Command = "status"
+		p.Args = nil
 	}
 	if _, ok := commandGroups[p.Command]; ok && len(p.Args) > 0 {
 		sub := p.Args[0]

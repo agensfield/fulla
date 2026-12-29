@@ -2,6 +2,7 @@
 package cli
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,16 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/agensfield/fulla/internal/config"
 	"github.com/agensfield/fulla/internal/fault"
 	"github.com/agensfield/fulla/internal/store"
 	"golang.org/x/term"
 )
+
+//go:embed agents.md
+var agentGuide string
 
 var Version = "0.1.0-dev"
 
@@ -143,12 +148,12 @@ var options = map[string]string{
 	"identity finalize": "", "identity rotate": "", "peer rotate": "expect-fingerprint",
 	"sync": "dry-run history", "remote serve": "", "peer add": "host remote-store remote-binary ssh-config expect-fingerprint", "peer accept": "expect-fingerprint", "peer list": "", "peer show": "", "peer remove": "",
 	"migrate":       "source dry-run",
-	"backup export": "full recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags + " full",
+	"backup export": "recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags,
 	"transfer export": "all recipient passphrase passphrase-fd output manifest", "transfer verify": recoveryFlags, "transfer import": recoveryFlags,
 	"init": "no-history dry-run", "add": writeOptions, "edit": writeOptions, "move": "dry-run", "remove": "dry-run", "batch": "dry-run",
 	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision heads as dry-run",
-	"search": "all-vaults tag service", "list": "all-vaults tag service", "info": "revision",
-	"run":    "env inject fd input file dry-run clean-env inherit",
+	"search": "all-vaults tag service limit", "list": "all-vaults tag service", "info": "revision",
+	"run":    "env inject fd input file dry-run clean-env inherit sync",
 	"status": "", "doctor": "deep", "identity show": "", "vault list": "", "vault create": "no-history",
 }
 
@@ -157,11 +162,21 @@ func (a *App) dispatch(p invocation) (any, error) {
 		a.line("%s", Version)
 		return object{"version": Version}, nil
 	}
+	if p.has("skill") || p.Command == "docs" && !p.has("help") {
+		if p.has("skill") && p.Command != "" || p.Command == "docs" && !slices.Equal(p.Args, []string{"agents"}) || len(p.Tail) > 0 {
+			return nil, fault.Usage("use fulla docs agents or fulla --skill")
+		}
+		if err := p.allow("skill"); err != nil {
+			return nil, err
+		}
+		a.human.WriteString(agentGuide)
+		return object{"topic": "agents", "version": Version, "text": agentGuide}, nil
+	}
 	if p.has("help") || p.Command == "" {
 		a.help(p)
 		return object{"help": a.human.String()}, nil
 	}
-	if len(p.Tail) > 0 && p.Command != "run" {
+	if len(p.Tail) > 0 && p.Command != "run" && p.Command != "completion" {
 		return nil, fault.Usage("unexpected arguments after --")
 	}
 	if p.Command == "completion" {
@@ -293,10 +308,20 @@ func (a *App) dispatch(p invocation) (any, error) {
 				}
 			}
 		}
-		a.heading(vault)
-		a.line("%d entries · %d revisions · %d conflicting heads", count, len(v.Revisions), conflicts)
+		a.heading(vault + "  /  " + p.Command)
+		a.line("  %s entries   %s revisions", a.ink(80, fmt.Sprint(count)), a.ink(110, fmt.Sprint(len(v.Revisions))))
+		if conflicts > 0 {
+			a.line("  %s  review history before use", a.ink(209, fmt.Sprintf("%d conflicting heads", conflicts)))
+		}
+		if p.Command == "doctor" {
+			a.line("  %s  %s", a.ink(80, "✓"), map[bool]string{true: "layout and selected vault values verified", false: "layout checked · use --deep to read values"}[p.has("deep")])
+		}
 		a.line("%q", s.Dir)
 		pending := s.Pending(vault)
+		waiting := s.Waiting(vault)
+		for _, fp := range waiting {
+			a.line("  %s  %s", a.ink(222, "no direct confirmation · relay possible"), fp)
+		}
 		if len(pending) > 0 {
 			a.line("Pending outbound: %s", strings.Join(pending, ", "))
 		}
@@ -304,7 +329,7 @@ func (a *App) dispatch(p invocation) (any, error) {
 			a.line("Interrupted identity cleanup; run identity finalize")
 		}
 
-		return object{"vault": vault, "entries": count, "revisions": len(v.Revisions), "conflicts": conflicts, "deep": p.has("deep"), "identity_cleanup_pending": s.Transition, "store_path": s.Dir, "pending": pending, "sources": c.Sources}, nil
+		return object{"vault": vault, "entries": count, "revisions": len(v.Revisions), "conflicts": conflicts, "deep": p.has("deep"), "identity_cleanup_pending": s.Transition, "store_path": s.Dir, "pending": pending, "unconfirmed_inbound": waiting, "sources": c.Sources}, nil
 	case "list", "info", "search", "history list", "history show":
 		return a.inspect(p, s, v, vault)
 	case "show":
@@ -319,7 +344,13 @@ func (a *App) dispatch(p invocation) (any, error) {
 		return a.run(p, c, s, v)
 	default:
 		result, err := a.mutate(p, c, s, v)
-		if err != nil || p.has("dry-run") || !c.SyncAfterWrite || len(s.Pending(vault)) == 0 {
+		if err != nil || p.has("dry-run") {
+			return result, err
+		}
+		if row, ok := result.(object); ok {
+			row["unconfirmed_inbound"] = s.Waiting(vault)
+		}
+		if !c.SyncAfterWrite || len(s.Pending(vault)) == 0 {
 			return result, err
 		}
 		// Publication succeeded independently. A failed push is a warning, so
@@ -328,7 +359,7 @@ func (a *App) dispatch(p invocation) (any, error) {
 		if p.has("json") {
 			q.Flags["json"] = []string{"true"}
 		}
-		if _, err = a.sync(q, s); err != nil {
+		if _, err = a.syncWithin(q, s, 2*time.Second); err != nil {
 			return commandResult{data: result, warnings: []any{"saved locally; propagation pending, run fulla sync --yes"}}, nil
 		}
 		return result, nil

@@ -101,7 +101,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     enroll("a", "b")
     call("a", "add", "service", "--stdin", data=b"original")
     call("a", "edit", "service", "--stdin", data=b"binary\x00\xff")
-    assert len(api("a", "sync", "b", "-n")["peers"][0]["state"]["push"]) == 1
+    assert [
+        ch["action"] for ch in api("a", "sync", "b", "-n")["peers"][0]["state"]["push"]
+    ] == ["add", "history"]
     call("b", "show", "service", status=1)
     sync("a", "b")
     assert call("b", "show", "service") == b"binary\x00\xff"
@@ -111,6 +113,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     token_id = api("a", "info", "deploy")["id"]
     sync("a", "b")
     enroll("b", "c")
+    intro = api("a", "sync", "b", "-n")["peers"][0]["state"]["membership"]
+    assert intro[0]["direction"] == "pull" and intro[0]["fingerprint"] == fp["c"]
+    assert fp["c"] not in api("a", "peer", "list")["members"]
     sync("b", "c")
     assert call("c", "show", "service") == b"binary\x00\xff"
     call("c", "move", "deploy", "ci/deploy")
@@ -131,6 +136,31 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     call("c", "show", "service", "--revision", original, status=1)
     sync("a", "b")
     assert fp["c"] in api("a", "peer", "list")["members"]
+    call("c", "add", "series", "--stdin", data=b"one")
+    call("c", "edit", "series", "--stdin", data=b"two")
+    mid = api("c", "info", "series")["revision"]
+    call("c", "edit", "series", "--stdin", data=b"three")
+    assert api("c", "sync", "status")["unconfirmed_inbound"]
+    call("c", "sync", "-y", status=1)
+    call("c", "run", "--sync", "-y", "--env", "TOKEN=series", "--", "true", status=1)
+    sync("b", "c")
+    call("a", "run", "--sync", "-y", "--env", "BAD-DEST=series", "--", "true", status=2)
+    call("a", "run", "--sync", "--env", "TOKEN=series", "--", "true", status=1)
+    call("a", "show", "series", status=1)
+    call(
+        "a",
+        "run",
+        "--sync",
+        "-y",
+        "--env",
+        "TOKEN=series",
+        "--",
+        "sh",
+        "-ec",
+        'test "$TOKEN" = three',
+    )
+    assert call("a", "show", "series", "--revision", mid) == b"two"
+    call("c", "show", "service", "--revision", original, status=1)
     connect("a", "c")
     assert api("a", "sync", "c", "--history", "-y")["peers"][0]["state"]["push"]
     assert call("c", "show", "service", "--revision", original) == b"original"

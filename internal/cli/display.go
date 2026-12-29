@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,6 +55,7 @@ func (a *App) help(p invocation) {
 			a.line("  Use add, edit, move or remove. Put --vault and --yes on batch.")
 		case "run":
 			a.line("\n  -i ENTRY expands its --map settings. Repeat mappings as needed.")
+			a.line("  --sync -y applies changes, including deletions, before launch.")
 			a.line("  Pin a version with @ENTRY~REVISION::FIELD.")
 			a.line("  fulla run -i ci --file KEY_FILE=deploy::key -n")
 			a.line("  fulla run --env TOKEN=ci::token -- ./deploy")
@@ -65,22 +67,25 @@ func (a *App) help(p invocation) {
 		case "remove":
 			a.line("  Use ci::field to remove a field. Name the entry to remove it entirely.")
 		case "sync":
-			a.line("\n  -n previews both directions. -y applies changes including deletions.")
-			a.line("  --history also sends retained values to one named peer.")
+			a.line("\n  fulla sync status shows outbound and inbound confirmation needs.")
+			a.line("  -n previews both directions. -y applies changes including deletions.")
+			a.line("  --history releases older values from before peer enrollment.")
 		case "resolve":
 			a.line("\n  Copy heads and the chosen revision from history list NAME --json.")
 		}
 	} else {
+		a.line("\n  Agents    %s   or  fulla --skill", a.ink(222, "fulla docs agents"))
 		a.line("\n  %s     init  add  edit  show  copy  list  search  info", a.ink(80, "daily"))
 		a.line("  %s    move  remove  batch  history  resolve  run", a.ink(80, "change"))
-		a.line("  %s    vault  identity  peer  sync  status  doctor", a.ink(80, "fleet"))
-		a.line("  %s    migrate  backup  transfer  completion  version", a.ink(80, "tools"))
+		a.line("  %s     vault  identity  peer  sync  status  doctor", a.ink(80, "fleet"))
+		a.line("  %s     migrate  backup  transfer  completion  version", a.ink(80, "tools"))
 		a.line("\n  fulla add ci/token --stdin\n  fulla search deploy\n  fulla run -i ci/publish --dry-run\n  fulla run --env TOKEN=ci/token -- ./deploy")
 	}
 	a.line("\n  --vault NAME  --store DIR  --config PATH  --json  --non-interactive  --yes")
 }
 
 var usage = map[string]string{
+	"docs": "agents   Print the built-in agent workflow guide",
 	"init": "[--no-history] [--yes]", "copy": "REF [--clear-after DURATION]", "list": "[TEXT...] [--all-vaults]",
 	"vault create": "NAME [--no-history]", "completion": "bash | zsh | fish",
 	"identity rotate": "--yes", "history show": "NAME --revision ID",
@@ -99,7 +104,7 @@ var usage = map[string]string{
 	"add":  "NAME... [--stdin | --generate | --from-file PATH | --field-file KEY=PATH] [--map ENV=KEY]",
 	"edit": "NAME[::FIELD]... [--stdin | --from-file PATH | --field-file KEY=PATH]",
 	"show": "NAME[::FIELD] | REF... --json", "run": "[-i ENTRY] [--env ENV=REF] [--file ENV=REF] [--fd N=REF] [--input REF] -- COMMAND ...",
-	"batch": "MANIFEST.json [--dry-run]", "move": "OLD NEW [OLD NEW ...]", "search": "TEXT [--tag TAG]", "remove": "NAME...", "info": "NAME | @ID",
+	"batch": "MANIFEST.json [--dry-run]", "move": "OLD NEW [OLD NEW ...]", "search": "[TEXT...] [--tag TAG] [--limit N] [--all-vaults]", "remove": "NAME...", "info": "NAME | @ID",
 	"history restore": "NAME --revision ID", "resolve": "NAME --revision ID --heads ID,ID [--as NEW_NAME]", "history list": "NAME",
 }
 
@@ -129,6 +134,7 @@ func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string
 			if err != nil {
 				return nil, err
 			}
+			a.heading(vault + "  /  history")
 			rows := []object{}
 			if v.Conflict(rs[0]) {
 				a.line("Heads  %s", v.Expected(rs[0].Entry))
@@ -149,7 +155,14 @@ func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string
 				if !r.Time.IsZero() {
 					when = relative(r.Time)
 				}
-				a.line("%s  %s  %s%s", a.ink(80, r.ID[:10]), when, r.Name, suffix)
+				color := 110
+				if v.IsHead(r) {
+					color = 80
+				}
+				if r.Deleted || v.Conflict(r) {
+					color = 209
+				}
+				a.line("%s  %-9s  %s%s", a.ink(color, r.ID[:10]), when, r.Name, a.ink(color, suffix))
 			}
 			return object{"revisions": rows}, nil
 		}
@@ -183,64 +196,123 @@ func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string
 			}
 		}
 		a.line("Revision  %s", r.ID)
+		if len(r.Env) > 0 && !r.Deleted {
+			a.line("Preview   fulla --vault %s run -i %s -n", vault, v.Short(r.Entry))
+		}
 		row := metadata(v, r)
 		row["vault"] = vault
 		return row, nil
 	}
+	return a.discover(p, s, vault)
+}
+func (a *App) discover(p invocation, s *store.Store, vault string) (any, error) {
 	names := []string{vault}
 	if p.has("all-vaults") {
 		names = slices.Sorted(maps.Keys(s.Vaults))
 	}
-	rows := []object{}
+	limit := 0
+	if p.has("limit") {
+		n, e := strconv.Atoi(p.value("limit"))
+		if e != nil || n < 1 {
+			return nil, fault.Usage("--limit requires a positive integer")
+		}
+		limit = n
+	}
+	type match struct {
+		vault string
+		r     *store.Revision
+		rank  int
+	}
+	var hits []match
+	query := strings.ToLower(strings.Join(p.Args, " "))
+	terms := strings.Fields(query)
 	for _, name := range names {
-		v = s.Vaults[name]
-		for _, r := range v.Heads(false) {
+	next:
+		for _, r := range s.Vaults[name].Heads(false) {
 			if p.has("service") && !strings.EqualFold(r.Service, p.value("service")) {
 				continue
 			}
-			fields := slices.Sorted(maps.Keys(r.Fields))
-			text := strings.ToLower(strings.Join([]string{r.Name, r.Description, r.Service, strings.Join(r.Tags, " "), strings.Join(fields, " ")}, " "))
-			match := true
 			for _, t := range p.Flags["tag"] {
-				match = match && slices.Contains(r.Tags, t)
-			}
-			for _, term := range p.Args {
-				match = match && strings.Contains(text, strings.ToLower(term))
-			}
-			if !match {
-				continue
-			}
-			row := metadata(v, r)
-			row["vault"] = name
-			rows = append(rows, row)
-			title := r.Name
-			if p.has("all-vaults") {
-				title = name + " / " + title
-			}
-			if v.Conflict(r) {
-				title += "  " + a.ink(209, "conflict "+r.ID[:8])
-			}
-			if p.Command == "list" {
-				a.line("%s", title)
-				continue
-			}
-			if len(rows) == 1 {
-				a.heading("search")
-			}
-			if a.width < 64 || utf8.RuneCountInString(title) > 26 {
-				a.line("%s  %s", a.ink(80, v.Short(r.Entry)), title)
-				if r.Description != "" {
-					a.line("  %s", r.Description)
+				if !slices.Contains(r.Tags, t) {
+					continue next
 				}
-			} else {
-				a.line("%s  %-26s  %s", a.ink(80, v.Short(r.Entry)), title, r.Description)
 			}
+			rank := 0
+			if len(terms) > 0 {
+				key := strings.ToLower(r.Name)
+				fields := slices.Sorted(maps.Keys(r.Fields))
+				text := strings.ToLower(strings.Join([]string{key, r.Description, r.Service, strings.Join(r.Tags, " "), strings.Join(fields, " ")}, " "))
+				for _, term := range terms {
+					if !strings.Contains(text, term) {
+						continue next
+					}
+				}
+				if p.Command == "search" {
+					switch {
+					case key == query:
+						rank = 4
+					case strings.HasSuffix(key, "/"+query):
+						rank = 3
+					case strings.HasPrefix(key, query):
+						rank = 2
+					case strings.Contains(key, query):
+						rank = 1
+					}
+				}
+			}
+			hits = append(hits, match{name, r, rank})
 		}
 	}
-	if len(rows) == 0 && p.Command == "search" {
-		a.line("No matches.")
+	slices.SortStableFunc(hits, func(a, b match) int { return b.rank - a.rank })
+	total := len(hits)
+	if limit > 0 && limit < total {
+		hits = hits[:limit]
 	}
-	return object{"entries": rows}, nil
+	if p.Command == "search" && total > 0 {
+		a.heading(fmt.Sprintf("search  /  %d of %d", len(hits), total))
+	}
+	rows := make([]object, 0, len(hits))
+	for _, hit := range hits {
+		r := hit.r
+		v := s.Vaults[hit.vault]
+		if p.has("json") {
+			row := metadata(v, r)
+			row["vault"] = hit.vault
+			rows = append(rows, row)
+			continue
+		}
+		title := r.Name
+		if p.has("all-vaults") {
+			title = hit.vault + " / " + title
+		}
+		if v.Conflict(r) {
+			title += "  " + a.ink(209, "conflict "+r.ID[:8])
+		}
+		if p.Command == "list" {
+			a.line("%s", title)
+			continue
+		}
+		detail := r.Description
+		if detail == "" {
+			detail = r.Service
+		}
+		if detail == "" {
+			detail = strings.Join(r.Tags, " · ")
+		}
+		short := a.ink(80, v.Short(r.Entry))
+		if a.width < 64 || utf8.RuneCountInString(title) > 26 || utf8.RuneCountInString(detail)+40 > a.width {
+			a.line("%s  %s", short, title)
+			if detail != "" {
+				a.line("  %s", a.ink(110, detail))
+			}
+		} else {
+			a.line("%s  %-26s  %s", short, title, a.ink(110, detail))
+		}
+	}
+	if total == 0 && p.Command == "search" {
+		a.line("No matches. Try --all-vaults or a shorter phrase.")
+	}
+	return object{"entries": rows, "total": total}, nil
 }
 func (a *App) show(p invocation, s *store.Store, v *store.Vault) (any, error) {
 	if len(p.Args) == 0 || len(p.Args) > 1 && !p.has("json") {

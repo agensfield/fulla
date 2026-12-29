@@ -73,7 +73,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		if strings.Trim(alias, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != "" || alias == "" {
 			return nil, fault.Usage("invalid alias")
 		}
-		result, e := contact(s, vault, alias, route, true, false, false)
+		result, e := contact(context.Background(), s, vault, alias, route, true, false, false)
 		if e != nil {
 			return nil, e
 		}
@@ -92,7 +92,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		}
 
 		route.Fingerprint = fp
-		result, e := contact(s, vault, alias, route, true, false, false)
+		result, e := contact(context.Background(), s, vault, alias, route, true, false, false)
 		if e != nil {
 			return nil, e
 		}
@@ -122,7 +122,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
-func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry, history bool) (store.Exchange, error) {
+func contact(parent context.Context, s *store.Store, vault, alias string, r store.Route, enroll, dry, history bool) (store.Exchange, error) {
 	var result store.Exchange
 	if r.Host == "" || strings.HasPrefix(r.Host, "-") || strings.ContainsFunc(r.Host, func(c rune) bool { return unicode.IsControl(c) || unicode.IsSpace(c) }) {
 		return result, fault.Usage("invalid SSH host")
@@ -144,7 +144,7 @@ func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry, hi
 	if r.Config != "" {
 		args = append(args, "-F", r.Config)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
 	ssh := exec.CommandContext(ctx, "ssh", append(args, "--", r.Host, cmd)...)
 	ssh.WaitDelay = 2 * time.Second
@@ -179,6 +179,15 @@ func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry, hi
 }
 
 func (a *App) sync(p invocation, s *store.Store) (any, error) {
+	return a.syncWithin(p, s, 0)
+}
+func (a *App) syncWithin(p invocation, s *store.Store, budget time.Duration) (any, error) {
+	ctx := context.Background()
+	if budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
 	if p.has("history") && len(p.Args) != 1 {
 		return nil, fault.Usage("--history requires one named peer")
 	}
@@ -192,9 +201,14 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 		}
 	}
 	results := []object{}
+	waiting := map[string][]string{}
+	shared := false
 	failed := false
 	applied := false
 	for _, vault := range slices.Sorted(maps.Keys(s.Vaults)) {
+		if p.has("history") && !p.has("vault") && vault != "default" {
+			continue
+		}
 		if p.has("vault") && p.value("vault") != vault {
 			continue
 		}
@@ -202,6 +216,12 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 		active, err := g.Roster.Active()
 		if err != nil {
 			return nil, err
+		}
+		shared = shared || len(active) > 1
+		if len(p.Args) == 0 {
+			if w := s.Waiting(vault); len(w) > 0 {
+				waiting[vault] = w
+			}
 		}
 		for _, alias := range slices.Sorted(maps.Keys(g.Routes)) {
 			if len(p.Args) == 1 && alias != p.Args[0] {
@@ -225,7 +245,7 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 					e = fault.New("peer.changed", "route changed during sync")
 					break
 				}
-				result, e = contact(current, vault, alias, currentRoute, false, dry, p.has("history"))
+				result, e = contact(ctx, current, vault, alias, currentRoute, false, dry, p.has("history"))
 				current.Close()
 				var why *fault.Error
 				if !errors.As(e, &why) || (why.Code != "sync.busy" && why.Code != "store.changed") {
@@ -247,15 +267,29 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 				}
 				continue
 			}
-			a.heading(vault + " / " + alias)
+			label := vault + " / " + alias
+			if dry {
+				label += "  ·  preview"
+			}
+			a.heading(label)
+			for _, m := range result.Membership {
+				arrow := "→"
+				if m.Direction == "pull" {
+					arrow = "←"
+				}
+				a.line("%s %s %s", a.ink(222, arrow), a.ink(222, m.Action), m.Fingerprint)
+			}
 			for _, ch := range result.Push {
 				a.line("%s %-8s %s", a.ink(80, "→"), ch.Action, ch.Name)
 			}
 			for _, ch := range result.Pull {
 				a.line("%s %-8s %s", a.ink(110, "←"), ch.Action, ch.Name)
 			}
-			if len(result.Push)+len(result.Pull) == 0 {
-				a.line("Up to date.")
+			if len(result.Push)+len(result.Pull)+len(result.Membership)+len(result.Conflicts) == 0 {
+				a.line("Current entries up to date.")
+			}
+			if result.Withheld > 0 {
+				a.line("  %d older revisions outside automatic sharing", result.Withheld)
 			}
 			for _, name := range result.Conflicts {
 				a.line("%s %s", a.ink(209, "conflict"), name)
@@ -274,8 +308,16 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 		err.Details["peers"] = results
 		return nil, err
 	}
-	if len(results) == 0 {
-		a.line("No outgoing routes.")
+	if len(results) == 0 && (shared || p.has("sync")) {
+		e := fault.New("sync.no_route", "no active outgoing route; a peer must connect or you must configure a route")
+		e.Details["unconfirmed_inbound"] = waiting
+		return nil, e
 	}
-	return object{"peers": results, "dry_run": dry}, nil
+	for _, name := range slices.Sorted(maps.Keys(waiting)) {
+		a.line("%s · %d peer(s) without direct confirmation · relay possible", name, len(waiting[name]))
+	}
+	if len(results) == 0 {
+		a.line("Local vault · no outgoing routes.")
+	}
+	return object{"peers": results, "dry_run": dry, "unconfirmed_inbound": waiting}, nil
 }
