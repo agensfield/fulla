@@ -100,7 +100,7 @@ def render(root: Path, version: str, commit: str) -> str:
         '  desc "Local-first secret custodian for humans and agents"',
         '  homepage "https://github.com/agensfield/fulla"',
         f'  version "{version}"',
-        '  license "AGPL-3.0-only"',
+        '  license "AGPL-3.0-or-later"',
         f"  # Reviewed release commit: {commit}",
     ]
     for system in ("darwin", "linux"):
@@ -123,7 +123,7 @@ def render(root: Path, version: str, commit: str) -> str:
   test do
     ENV["HOME"] = testpath
     assert_equal version.to_s, shell_output("#{bin}/fulla --version").strip
-    system bin/"fulla", "--store", testpath/"store", "init", "--no-git", "--yes"
+    system bin/"fulla", "--store", testpath/"store", "init", "--no-history", "--yes"
     pipe_output("#{bin}/fulla --store #{testpath}/store add probe --stdin", "fixture\n", 0)
     assert_equal "fixture\n", shell_output("#{bin}/fulla --store #{testpath}/store show probe")
   end

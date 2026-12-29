@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"maps"
 	"os"
 	"os/exec"
-	"sort"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -12,88 +16,208 @@ import (
 	"github.com/agensfield/fulla/internal/store"
 )
 
-func (a *App) run(p invocation, c *config.Resolved, s *store.Store) error {
-	if len(p.Args) != 0 || len(p.Tail) == 0 {
-		return fault.Usage("run requires mappings followed by -- COMMAND [ARG...]")
+type binding struct {
+	Kind     string `json:"kind"`
+	Target   string `json:"target"`
+	Name     string `json:"name"`
+	Entry    string `json:"id"`
+	Revision string `json:"revision"`
+	Field    string `json:"field"`
+	object   string
+	value    []byte
+}
+
+func plan(p invocation, v *store.Vault) ([]binding, error) {
+	var list []binding
+	seen := map[string]bool{}
+	add := func(kind, target string, r *store.Revision, field string) error {
+		if kind == "fd" {
+			fd, e := strconv.Atoi(target)
+			if e != nil || fd < 3 || fd > 255 || strconv.Itoa(fd) != target {
+				return fault.Usage("descriptor must be 3 through 255")
+			}
+		} else if kind != "stdin" && !config.EnvName(target) {
+			return fault.Usage("invalid environment name")
+		}
+		key := target
+		if kind == "stdin" {
+			key = "0"
+		}
+		if seen[key] {
+			return fault.Usage("duplicate destination: " + target)
+		}
+		seen[key] = true
+		list = append(list, binding{Kind: kind, Target: target, Name: r.Name, Entry: r.Entry, Revision: r.ID, Field: field, object: r.Fields[field]})
+		return nil
 	}
-	mappings := map[string]string{}
-	for _, mapping := range p.Flags["env"] {
-		name, entry, ok := strings.Cut(mapping, "=")
-		if !ok || !config.EnvName(name) {
-			return fault.Usage("invalid environment mapping; expected ENV_NAME=ENTRY")
+	for _, ref := range p.Flags["inject"] {
+		r, err := v.Lookup(ref, p.value("revision"), false)
+		if err != nil {
+			return nil, err
 		}
-		if _, err := store.EntryPath(entry); err != nil {
-			return err
+		if len(r.Env) == 0 {
+			return nil, fault.Usage("entry has no --map settings; choose --env ENV=REF")
 		}
-		if _, exists := mappings[name]; exists {
-			return fault.Usage("duplicate environment mapping")
+		for _, target := range slices.Sorted(maps.Keys(r.Env)) {
+			if err = add("env", target, r, r.Env[target]); err != nil {
+				return nil, err
+			}
 		}
-		mappings[name] = entry
 	}
-	if len(mappings) == 0 {
-		return fault.Usage("run requires at least one explicit --env mapping")
+	for _, kind := range []string{"env", "file", "fd", "input"} {
+		for _, arg := range p.Flags[kind] {
+			target, ref, ok := strings.Cut(arg, "=")
+			if kind == "input" {
+				target, ref, kind = "stdin", arg, "stdin"
+			} else if !ok {
+				return nil, fault.Usage("use DESTINATION=ENTRY[::FIELD]")
+			}
+			r, field, err := v.Select(ref, p.value("revision"))
+			if err != nil {
+				return nil, err
+			}
+			if err = add(kind, target, r, field); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(list) == 0 {
+		return nil, fault.Usage("run requires at least one mapping")
+	}
+	return list, nil
+}
+func (a *App) run(p invocation, c *config.Resolved, s *store.Store, v *store.Vault) (any, error) {
+	if len(p.Args) != 0 || (!p.has("dry-run") && (len(p.Tail) == 0 || p.has("json"))) {
+		return nil, fault.Usage("run requires -- COMMAND and owns its streams; use --json only with --dry-run")
 	}
 	if p.has("inherit") && !p.has("clean-env") {
-		return fault.Usage("--inherit requires --clean-env")
-	}
-	inherit := append(append([]string{}, c.Run.Inherit...), p.Flags["inherit"]...)
-	for _, name := range inherit {
-		if !config.EnvName(name) {
-			return fault.Usage("invalid inherited environment name")
-		}
-	}
-	executable, err := exec.LookPath(p.Tail[0])
-	if err != nil {
-		return fault.New("run.executable_missing", "target executable could not be resolved")
+		return nil, fault.Usage("--inherit requires --clean-env")
 	}
 	env := map[string]string{}
 	if p.has("clean-env") {
-		for _, name := range inherit {
-			if value, ok := os.LookupEnv(name); ok {
-				env[name] = value
+		for _, key := range append(c.Run.Inherit, p.Flags["inherit"]...) {
+			if !config.EnvName(key) {
+				return nil, fault.Usage("invalid inherited name")
+			}
+			if val, ok := os.LookupEnv(key); ok {
+				env[key] = val
 			}
 		}
 	} else {
-		for _, item := range os.Environ() {
-			name, value, ok := strings.Cut(item, "=")
-			if ok {
-				env[name] = value
+		for _, kv := range os.Environ() {
+			k, val, _ := strings.Cut(kv, "=")
+			env[k] = val
+		}
+	}
+	list, err := plan(p, v)
+	if err != nil {
+		return nil, err
+	}
+	if p.has("dry-run") {
+		a.heading("run · preview")
+		for _, b := range list {
+			a.line("  %-16s %s %s::%s  %s", b.Target, a.ink(80, "←"), b.Name, b.Field, a.ink(110, b.Revision[:8]))
+		}
+		return object{"mappings": list, "dry_run": true}, nil
+	}
+	exe, err := exec.LookPath(p.Tail[0])
+	if err != nil {
+		return nil, fault.New("run.executable_missing", "cannot resolve executable")
+	}
+	managed := false
+	for i := range list {
+		b := &list[i]
+		b.value, err = s.Value(b.object)
+		if err != nil {
+			return nil, err
+		}
+		if b.Kind == "env" {
+			val := string(b.value)
+			if strings.IndexByte(val, 0) >= 0 {
+				return nil, fault.New("run.invalid_value", "NUL cannot be represented in an environment")
 			}
+			env[b.Target] = val
+		} else {
+			managed = true
 		}
 	}
-	// Validate all names and destinations before reading the first secret.
-	for _, entry := range mappings {
-		exists, err := s.Exists(entry)
-		if err != nil {
-			return err
+	environment := func() []string {
+		result := []string{}
+		for k, val := range env {
+			result = append(result, k+"="+val)
 		}
-		if !exists {
-			return fault.New("entry.not_found", "mapped entry does not exist")
+		return result
+	}
+	if !managed {
+		if err = syscall.Exec(exe, p.Tail, environment()); err != nil {
+			return nil, fault.New("run.exec_failed", "could not replace process with target")
 		}
 	}
-	for name, entry := range mappings {
-		value, err := s.Read(entry)
-		if err != nil {
-			return err
+	cmd := &exec.Cmd{Path: exe, Args: p.Tail, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
+	var dir string
+	var readers []*os.File
+	for _, b := range list {
+		switch b.Kind {
+		case "file":
+			if dir == "" {
+				dir, err = os.MkdirTemp("", "fulla-run-")
+				if err != nil {
+					return nil, err
+				}
+				defer os.RemoveAll(dir)
+			}
+			name := filepath.Join(dir, b.Target)
+			if err = os.WriteFile(name, b.value, 0600); err != nil {
+				return nil, err
+			}
+			env[b.Target] = name
+		case "fd", "stdin":
+			rd, wr, e := os.Pipe()
+			if e != nil {
+				return nil, e
+			}
+			readers = append(readers, rd)
+			defer rd.Close()
+			defer wr.Close()
+			if b.Kind == "stdin" {
+				cmd.Stdin = rd
+			} else {
+				fd, _ := strconv.Atoi(b.Target)
+				for len(cmd.ExtraFiles) < fd-2 {
+					cmd.ExtraFiles = append(cmd.ExtraFiles, nil)
+				}
+				cmd.ExtraFiles[fd-3] = rd
+			}
+			go func() { defer wr.Close(); _, _ = wr.Write(b.value) }()
 		}
-		if strings.IndexByte(string(value), 0) >= 0 {
-			return fault.New("run.invalid_value", "mapped entry contains NUL and cannot be represented in an environment")
+	}
+	cmd.Env = environment()
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	if err = cmd.Start(); err != nil {
+		return nil, fault.New("run.exec_failed", "cannot start target")
+	}
+	for _, rd := range readers {
+		rd.Close()
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case sig := <-sigs:
+			_ = cmd.Process.Signal(sig)
+		case e := <-done:
+			if e == nil {
+				return nil, nil
+			}
+			if state := cmd.ProcessState; state != nil {
+				if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					return nil, childExit(128 + ws.Signal())
+				}
+				return nil, childExit(state.ExitCode())
+			}
+			return nil, fault.New("run.failed", "target wait failed")
 		}
-		env[name] = string(value)
 	}
-	keys := []string{}
-	for name := range env {
-		keys = append(keys, name)
-	}
-	sort.Strings(keys)
-	values := make([]string, 0, len(keys))
-	for _, name := range keys {
-		values = append(values, name+"="+env[name])
-	}
-	// Exec replaces this process: native PID, terminal, streams, signals, cwd,
-	// process group and exit status are inherited without a supervising parent.
-	if err := syscall.Exec(executable, p.Tail, values); err != nil {
-		return fault.New("run.exec_failed", "could not replace process with target executable")
-	}
-	return nil
 }

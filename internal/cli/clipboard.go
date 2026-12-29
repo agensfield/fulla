@@ -9,7 +9,7 @@ import (
 	"github.com/agensfield/fulla/internal/store"
 )
 
-func (a *App) copy(p invocation, c *config.Resolved, s *store.Store) (any, error) {
+func (a *App) copy(p invocation, c *config.Resolved, s *store.Store, v *store.Vault) (any, error) {
 	if len(p.Args) != 1 {
 		return nil, fault.Usage("copy requires one entry name")
 	}
@@ -31,7 +31,11 @@ func (a *App) copy(p invocation, c *config.Resolved, s *store.Store) (any, error
 	if err != nil {
 		return nil, err
 	}
-	value, err := s.Read(p.Args[0])
+	r, field, err := v.Select(p.Args[0], p.value("revision"))
+	if err != nil {
+		return nil, err
+	}
+	value, err := s.Value(r.Fields[field])
 	if err != nil {
 		return nil, err
 	}

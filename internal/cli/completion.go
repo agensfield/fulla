@@ -10,13 +10,13 @@ import (
 )
 
 var commandGroups = map[string]string{
-	"peer": "add list show rotate remove", "identity": "show rotate",
+	"peer": "add list show rotate remove", "identity": "show rotate", "vault": "list create",
 	"transfer": "export verify import", "history": "list show restore",
-	"backup": "list show restore prune export", "remote": "serve",
+	"backup": "restore export verify", "remote": "serve",
 }
 
-const commands = "init add show copy edit list remove move run sync peer identity transfer history backup status doctor git completion version remote"
-const globalOptions = "--store --config --json --non-interactive --yes --help --version"
+const commands = "init add show copy edit list remove move run search info batch resolve migrate vault sync peer identity transfer history backup status doctor completion version remote"
+const globalOptions = "--vault --store --config --json --non-interactive --yes --help --version"
 
 func (a *App) completion(p invocation) error {
 	if err := p.allow(); err != nil {
@@ -42,7 +42,7 @@ func (a *App) completion(p invocation) error {
 		} else {
 			script.WriteString("_fulla() {\n  local -a args\n  COMPREPLY=()\n  args=(\"${COMP_WORDS[@]:1:$((COMP_CWORD-1))}\")\n")
 		}
-		script.WriteString("  local word first='' second='' skip='' choices=''\n  for word in \"${args[@]}\"; do\n    if [ -n \"$skip\" ]; then skip=''; continue; fi\n    case \"$word\" in\n      --) return ;;\n      --store|--config) skip=1; continue ;;\n      --*) continue ;;\n    esac\n    if [ -z \"$first\" ]; then first=$word; else second=$word; break; fi\n  done\n  [ -n \"$skip\" ] && return\n")
+		script.WriteString("  local word first='' second='' skip='' choices=''\n  for word in \"${args[@]}\"; do\n    if [ -n \"$skip\" ]; then skip=''; continue; fi\n    case \"$word\" in\n      --) return ;;\n      --vault|--store|--config) skip=1; continue ;;\n      --*) continue ;;\n    esac\n    if [ -z \"$first\" ]; then first=$word; else second=$word; break; fi\n  done\n  [ -n \"$skip\" ] && return\n")
 		fmt.Fprintf(&script, "  if [ -z \"$first\" ]; then choices='%s'; elif [ -z \"$second\" ]; then\n    case \"$first\" in\n", commands)
 		for _, group := range groups {
 			fmt.Fprintf(&script, "      %s) choices='%s' ;;\n", group, commandGroups[group])
@@ -68,7 +68,7 @@ func (a *App) completion(p invocation) error {
         switch $word
             case --
                 return 1
-            case --store --config
+            case --vault --store --config
                 set skip 1
                 continue
             case '--*'

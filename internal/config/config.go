@@ -164,7 +164,7 @@ func Resolve(flags Flags, getenv func(string) string) (*Resolved, error) {
 	if getenv("XDG_DATA_HOME") != "" {
 		c.Sources["store"] = "XDG_DATA_HOME"
 	}
-	for _, candidate := range []struct{ value, source string }{{getenv("PA_DIR"), "PA_DIR"}, {c.Store, "config"}, {getenv("FULLA_DIR"), "FULLA_DIR"}, {flags.Store, "flag"}} {
+	for _, candidate := range []struct{ value, source string }{{c.Store, "config"}, {getenv("FULLA_DIR"), "FULLA_DIR"}, {flags.Store, "flag"}} {
 		if candidate.value != "" {
 			c.StorePath = candidate.value
 			c.Sources["store"] = candidate.source

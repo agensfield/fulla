@@ -15,8 +15,18 @@ type invocation struct {
 	Tail    []string
 }
 
-var booleanFlags = map[string]bool{"passphrase": true, "json": true, "non-interactive": true, "yes": true, "help": true, "version": true, "stdin": true, "generate": true, "no-git": true, "adopt": true, "dry-run": true, "permanent-delete": true, "deep": true, "fix-permissions": true, "clean-env": true, "no-clear": true, "full": true, "fail-on-skip": true, "destroy-retired-key": true, "compromise": true}
-var valueFlags = map[string]bool{"store": true, "config": true, "from-fd": true, "length": true, "alphabet": true, "env": true, "inherit": true, "clear-after": true, "recipient": true, "identity": true, "output": true, "manifest": true, "passphrase-fd": true, "expect-fingerprint": true, "host": true, "remote-store": true, "acknowledge": true, "recover-lock": true, "older-than": true, "keep": true, "report": true, "phase": true, "remote-binary": true, "ssh-option": true}
+func words(names string) map[string]bool {
+	m := map[string]bool{}
+	for _, name := range strings.Fields(names) {
+		m[name] = true
+	}
+	return m
+}
+
+var booleanFlags = words("passphrase json non-interactive yes help version stdin generate dry-run no-history deep clean-env no-clear all-vaults full history")
+var valueFlags = words("store config vault from-fd from-file length alphabet env inherit clear-after recipient identity output manifest passphrase-fd expect-fingerprint host remote-store remote-binary revision tag service description map field-file field-fd inject fd file input batch source name every")
+var repeat = words("env inherit recipient tag map field-file field-fd inject fd file source from-file from-fd")
+var short = map[string]string{"-h": "--help", "-v": "--version", "-i": "--inject", "-y": "--yes", "-n": "--dry-run", "-j": "--json"}
 
 func parse(args []string) (invocation, error) {
 	p := invocation{Args: []string{}, Flags: map[string][]string{}}
@@ -26,11 +36,8 @@ func parse(args []string) (invocation, error) {
 			p.Tail = args[i+1:]
 			break
 		}
-		if a == "-h" {
-			a = "--help"
-		}
-		if a == "-v" {
-			a = "--version"
+		if opt, ok := short[a]; ok {
+			a = opt
 		}
 		if strings.HasPrefix(a, "-") {
 			if !strings.HasPrefix(a, "--") {
@@ -60,17 +67,28 @@ func parse(args []string) (invocation, error) {
 			p.Flags[name] = append(p.Flags[name], value)
 			continue
 		}
-		p.Args = append(p.Args, a)
-	}
-	if len(p.Args) > 0 {
-		p.Command = p.Args[0]
-		p.Args = p.Args[1:]
-		if canonical, ok := aliases[p.Command]; ok {
-			p.Command = canonical
+		if p.Command == "" {
+			p.Command = a
+			if canonical, ok := aliases[a]; ok {
+				p.Command = canonical
+			}
+		} else {
+			p.Args = append(p.Args, a)
 		}
 	}
+	if _, ok := commandGroups[p.Command]; ok && len(p.Args) > 0 {
+		sub := p.Args[0]
+		if sub == "ls" {
+			sub = "list"
+		}
+		if sub == "rm" {
+			sub = "remove"
+		}
+		p.Command += " " + sub
+		p.Args = p.Args[1:]
+	}
 	for name, values := range p.Flags {
-		if len(values) > 1 && name != "env" && name != "inherit" && name != "recipient" && name != "ssh-option" {
+		if len(values) > 1 && !repeat[name] {
 			return p, fault.Usage("duplicate option: --" + name)
 		}
 	}
@@ -86,7 +104,7 @@ func (p invocation) value(name string) string {
 }
 
 func (p invocation) allow(names ...string) error {
-	allowed := map[string]bool{"json": true, "non-interactive": true, "yes": true, "help": true, "version": true, "store": true, "config": true}
+	allowed := map[string]bool{"json": true, "non-interactive": true, "yes": true, "help": true, "version": true, "store": true, "config": true, "vault": true}
 	for _, name := range names {
 		allowed[name] = true
 	}

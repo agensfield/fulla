@@ -89,11 +89,11 @@ for case in cases:
         assert result.returncode == 0 and not result.stderr, result.stderr
         formula = result.stdout.decode()
         assert formula.count("      url ") == 4 and formula.count("      sha256 ") == 4
-        assert commit in formula and 'license "AGPL-3.0-only"' in formula
+        assert commit in formula and 'license "AGPL-3.0-or-later"' in formula
         for name, digest in sums.items():
             if name != source:
                 assert f"/v{version}/{name}" in formula and digest in formula
-        assert '"fixture\\n"' in formula and '"--no-git"' in formula
+        assert '"fixture\\n"' in formula and '"--no-history"' in formula
         output = root / "fulla.rb"
         _ = output.write_bytes(result.stdout)
         _ = subprocess.run(

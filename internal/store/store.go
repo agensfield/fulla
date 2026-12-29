@@ -1,344 +1,293 @@
-// Package store implements the pa-v1 layout and Fulla's private metadata.
+// Package store publishes a single encrypted catalog over immutable age files.
 package store
 
 import (
-	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"filippo.io/age"
 	"github.com/agensfield/fulla/internal/crypt"
 	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/protocol"
 	"github.com/agensfield/fulla/internal/securefs"
+	"golang.org/x/sys/unix"
 )
 
-const metadata = ".fulla"
-const maxMetadata = 4 << 20
+const catalog = "catalog.age"
+const alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
 
-type Metadata struct {
-	Version int            `json:"version"`
-	Profile string         `json:"profile"`
-	StoreID string         `json:"store_id"`
-	Domains map[string]int `json:"domains"`
+func ID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return base32.NewEncoding(alphabet).WithPadding(base32.NoPadding).EncodeToString(b[:])
 }
+func validID(id string) bool { return len(id) == 26 && strings.Trim(id, alphabet) == "" }
 
+type Catalog struct {
+	Version int
+	Device  string
+	Vaults  map[string]*Vault
+}
 type Store struct {
-	Dir                     string
-	Root                    *os.Root
-	Meta                    Metadata
-	UI                      *crypt.UI
-	ExpectedFingerprint     string
-	ExpectedPeerName        string
-	ExpectedPeerFingerprint string
+	*Catalog
+	Dir     string
+	Key     *age.X25519Identity
+	root    *os.Root
+	base    [32]byte
+	pending map[string][]byte
 }
 
-func Open(directory string, adopted bool, ui *crypt.UI) (*Store, error) {
-	root, err := securefs.Open(directory)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fault.New("store.uninitialized", "store does not exist; run fulla init")
-	}
-	if err != nil {
-		return nil, fault.New("store.unsafe", err.Error())
-	}
-	s := &Store{Dir: directory, Root: root, UI: ui}
-	if err := s.Validate(); err != nil {
-		root.Close()
-		return nil, err
-	}
-	data, err := securefs.Read(root, metadata+"/store.json", maxMetadata)
-	if errors.Is(err, fs.ErrNotExist) && !adopted {
-		return s, nil
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		root.Close()
-		return nil, fault.New("store.uninitialized", "compatible candidate requires fulla init --adopt --dry-run")
-	}
-	if err != nil {
-		root.Close()
-		return nil, fault.New("metadata.invalid", "cannot read store metadata")
-	}
-	if err := decodeMetadata(data, &s.Meta); err != nil {
-		root.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *Store) Close() error { return s.Root.Close() }
-
-func (s *Store) Validate() error {
-	if err := securefs.ValidateTree(s.Root); err != nil {
-		return fault.New("store.unsafe", err.Error())
-	}
-	for _, name := range []string{"identities", "recipients"} {
-		if _, err := securefs.Read(s.Root, name, maxMetadata); err != nil {
-			return fault.New("store.invalid", "missing or unsafe "+name)
-		}
-	}
-	info, err := s.Root.Lstat("passwords")
-	if err != nil || !info.IsDir() {
-		return fault.New("store.invalid", "missing passwords directory")
-	}
-	_, err = s.Names()
-	return err
-}
-
-func decodeMetadata(data []byte, out *Metadata) error {
-	if err := StrictJSON(data, out); err != nil {
-		return err
-	}
-	if out.Version != 1 || out.Profile != "pa-v1" || out.StoreID == "" {
-		return fault.New("metadata.unsupported", "unsupported store metadata")
-	}
-	return nil
-}
-
-func (s *Store) domainVersion(domain string) (int, error) {
-	// Long-lived RPC/store handles must not authorize writes using the manifest
-	// cached at Open. Repeated checks under mutation locks must stay authoritative.
-	data, err := securefs.Read(s.Root, metadata+"/store.json", maxMetadata)
-	if err != nil {
-		return 0, fault.New("metadata.invalid", "cannot read current store metadata")
-	}
-	var current Metadata
-	if err := decodeMetadata(data, &current); err != nil {
-		return 0, err
-	}
-	v, ok := current.Domains[domain]
-	if !ok || v < 1 {
-		return 0, fault.New("metadata.unsupported", "unsupported "+domain+" metadata; use a compatible Fulla binary")
+func (s *Store) Close()              { s.root.Close() }
+func (s *Store) Fingerprint() string { return crypt.Fingerprint(s.Key.Recipient().String()) }
+func (s *Store) Vault(name string) (*Vault, error) {
+	v := s.Vaults[name]
+	if v == nil {
+		return nil, fault.New("vault.not_found", "unknown vault")
 	}
 	return v, nil
 }
 
-func (s *Store) RequireDomain(domain string) error {
-	v, err := s.domainVersion(domain)
+func Open(dir string) (*Store, error) {
+	r, err := securefs.Open(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fault.New("store.uninitialized", "run fulla init to create a store")
+		}
+		return nil, fault.New("store.unsafe", "check store path, ownership and permissions")
+	}
+	s := &Store{Dir: dir, root: r, pending: make(map[string][]byte)}
+	if err = s.load(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+func (s *Store) load() error {
+	b, err := securefs.Read(s.root, "identity", 4096)
+	if err != nil {
+		return fault.New("store.uninitialized", "missing or unsafe Fulla identity; use migrate for a pa store")
+	}
+	s.Key, err = age.ParseX25519Identity(strings.TrimSpace(string(b)))
+	clear(b)
+	if err != nil {
+		return fault.New("identity.invalid", "invalid local identity")
+	}
+	data, err := securefs.Read(s.root, catalog, crypt.MaxEntryBytes+1<<20)
+	if err != nil {
+		return fault.New("store.invalid", "missing or unsafe catalog")
+	}
+	s.base = sha256.Sum256(data)
+	plain, err := crypt.Decrypt(data, []age.Identity{s.Key})
 	if err != nil {
 		return err
 	}
-	if v != 1 {
-		return fault.New("metadata.unsupported", "unsupported "+domain+" metadata; use a compatible Fulla binary")
+	defer clear(plain)
+	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || s.Version != 1 || s.Vaults["default"] == nil || !validID(s.Device) {
+		return fault.New("catalog.unsupported", "invalid or unsupported catalog")
+	}
+	for name, v := range s.Vaults {
+		if !validLabel(name) || v == nil || !validID(v.ID) || v.Revisions == nil {
+			return fault.New("vault.invalid", "invalid vault")
+		}
+		if err := v.Index(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func StrictJSON(data []byte, out any) error {
-	if !json.Valid(data) {
-		return fault.New("metadata.invalid", "malformed JSON metadata")
-	}
-	// A token walk rejects duplicate object members, which encoding/json's
-	// ordinary decoder otherwise silently accepts.
-	d := json.NewDecoder(bytes.NewReader(data))
-	if err := uniqueObjectKeys(d); err != nil {
+// Create also stages a full restore. No usable store exists until the rename.
+func Create(dir string, build func(*Store) error) error {
+	dst, err := securefs.Canonical(dir, true)
+	if err != nil {
 		return err
 	}
-	d = json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	if err := d.Decode(out); err != nil {
-		return fault.New("metadata.invalid", "unknown field or invalid metadata shape")
+	if _, err = os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		return fault.New("store.exists", "choose a new store directory")
 	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return fault.New("metadata.invalid", "trailing metadata")
+	parent := filepath.Dir(dst)
+	if err = os.MkdirAll(parent, 0700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	stage := ".fulla-" + ID()
+	if err = root.Mkdir(stage, 0700); err != nil {
+		return err
+	}
+	defer root.RemoveAll(stage)
+	r, err := root.OpenRoot(stage)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	key, err := age.GenerateX25519Identity()
+	if err != nil {
+		return err
+	}
+	if err = securefs.WriteNew(r, "identity", []byte(key.String()+"\n")); err != nil {
+		return err
+	}
+	s := &Store{Dir: dst, root: r, Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}
+	if build != nil {
+		if err = build(s); err != nil {
+			return err
+		}
+	}
+	data, err := s.encode()
+	if err != nil {
+		return err
+	}
+	if err = s.flush(); err != nil {
+		return err
+	}
+	if err = securefs.WriteNew(r, catalog, data); err != nil {
+		return err
+	}
+	if err = securefs.RenameNew(root, stage, filepath.Base(dst)); err != nil {
+		return err
+	}
+	if securefs.SyncDir(root, ".") != nil {
+		return fault.Applied("store published but directory sync failed", s.Device)
 	}
 	return nil
 }
 
-func uniqueObjectKeys(d *json.Decoder) error {
-	tok, err := d.Token()
+func (s *Store) encode() ([]byte, error) {
+	data, err := json.Marshal(s.Catalog)
 	if err != nil {
-		return fault.New("metadata.invalid", "malformed metadata")
+		return nil, err
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
+	if len(data) > crypt.MaxEntryBytes {
+		return nil, fault.New("catalog.limit", "catalog exceeds supported size")
 	}
-	if delim == '{' {
-		seen := map[string]bool{}
-		for d.More() {
-			key, err := d.Token()
-			if err != nil {
-				return err
-			}
-			name, ok := key.(string)
-			if !ok || seen[name] {
-				return fault.New("metadata.invalid", "duplicate metadata field")
-			}
-			seen[name] = true
-			if err := uniqueObjectKeys(d); err != nil {
-				return err
+	return crypt.Encrypt(data, []age.Recipient{s.Key.Recipient()})
+}
+
+// Keep new ciphertext in memory until the entire request has validated.
+// Files orphaned by interruption are unreachable from the old catalog.
+func (s *Store) Put(value []byte) (string, error) {
+	if len(value) > crypt.MaxEntryBytes {
+		return "", fault.New("entry.too_large", "field exceeds limit")
+	}
+	b, err := crypt.Encrypt(value, []age.Recipient{s.Key.Recipient()})
+	if err != nil {
+		return "", err
+	}
+	id := ID()
+	s.pending[id] = b
+	return id, nil
+}
+func (s *Store) Value(id string) ([]byte, error) {
+	if !validID(id) {
+		return nil, fault.New("entry.unavailable", "historical field is unavailable")
+	}
+	b := s.pending[id]
+	if b == nil {
+		var err error
+		b, err = securefs.Read(s.root, id+".age", crypt.MaxEntryBytes+1<<20)
+		if err != nil {
+			return nil, fault.New("entry.unreadable", "missing or unsafe field ciphertext")
+		}
+	}
+	return crypt.Decrypt(b, []age.Identity{s.Key})
+}
+func (s *Store) flush() error {
+	for id, data := range s.pending {
+		if err := securefs.WriteNew(s.root, id+".age", data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Optimistic readers never hold a lock across input, SSH or a child process.
+// Writers recheck the encrypted snapshot under a crash-released directory lock.
+func (s *Store) Commit() error {
+	obsolete := s.dropHistory()
+
+	data, err := s.encode()
+	if err != nil {
+		return err
+	}
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err = unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return fault.New("store.locked", "another writer is publishing; retry")
+		}
+		return fault.New("store.lock_failed", "cannot lock store directory")
+	}
+	current, err := securefs.Read(s.root, catalog, crypt.MaxEntryBytes+1<<20)
+	if err != nil {
+		return err
+	}
+	if sha256.Sum256(current) != s.base {
+		return fault.New("store.changed", "store changed; re-read before retrying")
+	}
+	if err = s.flush(); err != nil {
+		return err
+	}
+	published, err := securefs.ReplacePublished(s.root, catalog, data)
+	if published {
+		s.base = sha256.Sum256(data)
+		clear(s.pending)
+		if err != nil {
+			return fault.Applied("catalog published but directory sync failed", s.Device)
+		}
+	}
+	if published {
+		for id := range obsolete {
+			if err := s.root.Remove(id + ".age"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fault.Applied("catalog published but retired value cleanup failed", s.Device)
 			}
 		}
-	} else if delim == '[' {
-		for d.More() {
-			if err := uniqueObjectKeys(d); err != nil {
-				return err
-			}
-		}
 	}
-	_, err = d.Token()
 	return err
 }
 
-func (s *Store) Names() ([]string, error) {
-	names := []string{}
-	err := fs.WalkDir(s.Root.FS(), "passwords", func(name string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+// Retain ancestry, never historical payloads, in a no-history vault.
+// Only unlink objects known to have been superseded by this transaction.
+func (s *Store) dropHistory() map[string]bool {
+	obsolete := map[string]bool{}
+	for _, v := range s.Vaults {
+		if !v.NoHistory {
+			continue
 		}
-		if name == "passwords" {
-			return nil
-		}
-		if e.IsDir() && path.Base(name) == ".git" {
-			return fs.SkipDir
-		}
-		if e.IsDir() {
-			return nil
-		}
-		// Shell pa creates this Git metadata file beside its encrypted entries.
-		// Preserve it as repository configuration, never as a password entry.
-		if name == "passwords/.gitattributes" {
-			return nil
-		}
-		if !strings.HasSuffix(name, ".age") {
-			return fault.New("store.invalid", "unexpected file in password directory")
-		}
-		entry := strings.TrimSuffix(strings.TrimPrefix(name, "passwords/"), ".age")
-		if err := protocol.ValidateName(entry); err != nil {
-			return fault.New("entry.invalid_name", "invalid stored entry name")
-		}
-		names = append(names, entry)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
-func EntryPath(name string) (string, error) {
-	if err := protocol.ValidateName(name); err != nil {
-		return "", fault.Usage("invalid entry name")
-	}
-	return "passwords/" + name + ".age", nil
-}
-
-func (s *Store) Exists(name string) (bool, error) {
-	p, err := EntryPath(name)
-	if err != nil {
-		return false, err
-	}
-	info, err := s.Root.Lstat(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := securefs.ValidateInfo(p, info, true); err != nil {
-		return false, fault.New("store.unsafe", err.Error())
-	}
-	return info.Mode().IsRegular(), nil
-}
-
-func (s *Store) Keys() ([]age.Identity, []age.Recipient, error) {
-	private, err := securefs.Read(s.Root, "identities", maxMetadata)
-	if err != nil {
-		return nil, nil, err
-	}
-	public, err := securefs.Read(s.Root, "recipients", maxMetadata)
-	if err != nil {
-		return nil, nil, err
-	}
-	ids, err := crypt.Identities(private, s.UI)
-	if err != nil {
-		return nil, nil, err
-	}
-	rs, err := crypt.Recipients(public, s.UI)
-	return ids, rs, err
-}
-
-func (s *Store) Ciphertext(name string) ([]byte, error) {
-	p, err := EntryPath(name)
-	if err != nil {
-		return nil, err
-	}
-	data, err := securefs.Read(s.Root, p, crypt.MaxEntryBytes+1<<20)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fault.New("entry.not_found", "entry does not exist")
-	}
-	return data, err
-}
-
-func (s *Store) Read(name string) ([]byte, error) {
-	if err := s.Unlocked(); err != nil {
-		return nil, err
-	}
-	c, err := s.Ciphertext(name)
-	if err != nil {
-		return nil, err
-	}
-	ids, _, err := s.Keys()
-	if err != nil {
-		return nil, err
-	}
-	return crypt.Decrypt(c, ids)
-}
-
-func (s *Store) DeepVerify() error {
-	ids, rs, err := s.Keys()
-	if err != nil {
-		return err
-	}
-	if err := crypt.VerifyRecipient(rs, ids); err != nil {
-		return err
-	}
-	names, err := s.Names()
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		c, err := s.Ciphertext(name)
-		if err != nil {
-			return err
-		}
-		plain, err := crypt.Decrypt(c, ids)
-		clear(plain)
-		if err != nil {
-			classified := streamFailure(err, "store.decrypt_failed", "entry verification failed")
-			var e *fault.Error
-			if !errors.As(classified, &e) || e.Code != "store.decrypt_failed" {
-				return classified
+		for _, r := range v.Revisions {
+			if v.IsHead(r) {
+				continue
 			}
-			e.Details["name"] = name
-			return e
+			for _, id := range r.Fields {
+				obsolete[id] = true
+			}
+			r.Fields = nil
+			r.Env = nil
 		}
 	}
-	return nil
-}
-
-func (s *Store) Unlocked() error {
-	if _, err := s.Root.Lstat("lock"); err == nil {
-		return fault.New("store.locked", "store is locked; inspect with fulla doctor")
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	for _, pending := range []string{"pending.json", "rotation.json", "prune.json", "basic-v1/pending.json"} {
-		if _, err := s.Root.Lstat(metadata + "/" + pending); err == nil {
-			return fault.New("transaction.pending", "explicit transaction recovery is required")
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+	if len(obsolete) > 0 {
+		for _, v := range s.Vaults {
+			for _, r := range v.Revisions {
+				for _, id := range r.Fields {
+					delete(obsolete, id)
+				}
+			}
+		}
+		for id := range obsolete {
+			delete(s.pending, id)
 		}
 	}
-	return nil
+	return obsolete
 }
-
-func (s *Store) PasswordDirectory() string { return filepath.Join(s.Dir, "passwords") }

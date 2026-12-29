@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="fulla-go-install-") as temporary:
         assert result["schema"] == "fulla.cli/v1" and result["ok"] is True
         return result
 
-    _ = success(["init", "--no-git", "--yes"])
+    _ = success(["init", "--no-history", "--yes"])
     fixture = b"installed Fulla fixture\x00\xff\n"
     _ = success(["add", "probe", "--stdin"], fixture)
     assert fulla(["show", "probe"]) == fixture
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="fulla-go-install-") as temporary:
                 "goarch": toolchain["GOARCH"],
                 "binary_sha256": binary_hash,
                 "fresh_module_and_build_caches": True,
-                "no_git_init_add_raw_json_deep_doctor": True,
+                "no_history_init_add_raw_json_deep_doctor": True,
                 "release_acceptance": False,
             }
         )
