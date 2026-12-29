@@ -42,6 +42,7 @@ type Route struct {
 type Group struct {
 	Roster   Roster
 	Routes   map[string]Route
+	Observed map[string]int `json:",omitempty"` // inbound peer already presented these changes
 	Accept   string
 	Approved []string // inbound replacement fingerprints independently confirmed here
 }
@@ -116,6 +117,12 @@ func (s *Store) decide(g *Group, m Member, remove, successor bool) error {
 // an identity. Authority granted by a retired device survives only when
 // already known to the remover. Disputed grants require a new active sponsor.
 func (r Roster) Active() (map[string]Member, error) {
+	return r.evaluate(nil)
+}
+
+type lineage map[string]string
+
+func (r Roster) evaluate(previous lineage) (map[string]Member, error) {
 	bad := fault.New("peer.invalid", "invalid vault membership proof")
 	if !validID(r.Vault) || !r.Founder.valid() {
 		return nil, bad
@@ -162,6 +169,25 @@ func (r Roster) Active() (map[string]Member, error) {
 		}
 		if len(allowed) == count {
 			break
+		}
+	}
+	// Use the same authorization as membership. A later independent grant
+	// must never revive the history rights of a disputed successor.
+	if previous != nil {
+		for _, d := range r.Decisions {
+			c := d.Change
+			if !c.Successor || c.Remove || !allowed[c.By] || !authorized(d) {
+				continue
+			}
+			fp := c.Subject.Fingerprint()
+			for _, retire := range revoked[c.By] {
+				if retire.By == fp {
+					if prior, ok := previous[fp]; ok && prior != c.By {
+						return nil, bad
+					}
+					previous[fp] = c.By
+				}
+			}
 		}
 	}
 	// Retirements by established members stand even if they removed one
@@ -252,4 +278,40 @@ func (g *Group) approve(fp string) {
 	if g.Roster.replacement(fp) && !slices.Contains(g.Approved, fp) {
 		g.Approved = append(g.Approved, fp)
 	}
+}
+
+// Follow signed key rotations. An unrelated new grant starts a new history
+// boundary even if it reuses an SSH alias or machine name.
+func (l lineage) principal(fp string) string {
+	current := fp
+	for range len(l) + 1 {
+		prior, ok := l[current]
+		if !ok {
+			return current
+		}
+		current = prior
+	}
+	return fp
+}
+
+// Inbound-only machines cannot promise that a caller saved their reply.
+// A later inventory showing the same changes is positive confirmation.
+func (s *Store) Waiting(name string) []string {
+	out := []string{}
+	g := s.Groups[name]
+	if g == nil {
+		return out
+	}
+	members, _ := g.Roster.Active()
+	delete(members, s.Fingerprint())
+	for _, r := range g.Routes {
+		delete(members, r.Fingerprint)
+	}
+	for fp := range members {
+		if g.Observed[fp] < len(s.Vaults[name].Revisions)+len(g.Roster.Decisions) {
+			out = append(out, fp)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

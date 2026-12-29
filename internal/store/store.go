@@ -62,6 +62,9 @@ func (s *Store) Vault(name string) (*Vault, error) {
 func Open(dir string) (*Store, error) {
 	r, err := securefs.Open(dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, fault.New("store.permission_denied", "check store ownership and access")
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fault.New("store.uninitialized", "run fulla init to create a store")
 		}
@@ -105,7 +108,7 @@ func (s *Store) load() error {
 		return err
 	}
 	defer clear(plain)
-	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || s.Version != 1 || len(s.Signing) != ed25519.PrivateKeySize || s.Groups == nil || s.Vaults["default"] == nil || !validID(s.Device) {
+	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || (s.Version != 1 && s.Version != 2) || len(s.Signing) != ed25519.PrivateKeySize || s.Groups == nil || s.Vaults["default"] == nil || !validID(s.Device) {
 		return fault.New("catalog.unsupported", "invalid or unsupported catalog")
 	}
 	for name, g := range s.Groups {
@@ -113,9 +116,15 @@ func (s *Store) load() error {
 		if g == nil || g.Routes == nil || v == nil || v.ID != g.Roster.Vault {
 			return fault.New("vault.invalid", "invalid local group")
 		}
-		if _, err := g.Roster.Active(); err != nil {
+		previous := lineage{}
+		active, err := g.Roster.evaluate(previous)
+		if err != nil {
 			return err
 		}
+		for fp := range active {
+			v.audience = append(v.audience, previous.principal(fp))
+		}
+		slices.Sort(v.audience)
 	}
 	for name, v := range s.Vaults {
 		if !validLabel(name) || v == nil || !validID(v.ID) || v.Revisions == nil {
@@ -137,7 +146,7 @@ func New() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Signing: signing, Groups: map[string]*Group{}, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}, nil
+	return &Store{Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 2, Signing: signing, Groups: map[string]*Group{}, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}, nil
 }
 
 // Create also stages a full restore. No usable store exists until the rename.
@@ -202,6 +211,8 @@ func Create(dir string, build func(*Store) error) error {
 }
 
 func (s *Store) encode() ([]byte, error) {
+	// Version 1 has no history audience. Keep those past values opt-in.
+	s.Version = 2
 	data, err := json.Marshal(s.Catalog)
 	if err != nil {
 		return nil, err
@@ -287,6 +298,7 @@ func (s *Store) CommitEntries(v *Vault, edits []*Revision) error {
 						return err
 					}
 				}
+				r.Audience = current.audience
 				current.Revisions[r.ID] = r
 				current.heads[r.Entry] = []*Revision{r}
 				current.names, current.prefixes = nil, nil
@@ -393,8 +405,7 @@ func (s *Store) dropHistory() map[string]bool {
 			for _, id := range r.Fields {
 				obsolete[id] = true
 			}
-			r.Fields = nil
-			r.Env = nil
+			*r = *r.link()
 		}
 	}
 	if len(obsolete) > 0 {

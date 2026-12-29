@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
+	"github.com/agensfield/fulla/internal/crypt"
 	"github.com/agensfield/fulla/internal/fault"
 )
 
@@ -128,7 +131,9 @@ func TestMembershipConvergesAcrossConcurrentRemoval(t *testing.T) {
 	decide(a, x, false)
 	common := g.Roster
 	common.Decisions = slices.Clone(common.Decisions)
-	decide(x, d, false)
+	if err := x.decide(g, d.Member(), false, true); err != nil {
+		t.Fatal(err)
+	}
 	decide(d, x, true)
 	rotation := g.Roster
 	g.Roster = common
@@ -139,6 +144,11 @@ func TestMembershipConvergesAcrossConcurrentRemoval(t *testing.T) {
 	active, err := g.Roster.Active()
 	if err != nil || len(active) != 2 || active[d.Fingerprint()].valid() || active[x.Fingerprint()].valid() {
 		t.Fatal("disputed successor retained authority")
+	}
+	decide(b, d, false)
+	prior := lineage{}
+	if _, err := g.Roster.evaluate(prior); err != nil || prior.principal(d.Fingerprint()) != d.Fingerprint() {
+		t.Fatal("fresh grant inherited disputed history")
 	}
 	// Mutually unaware removals cannot be combined into an empty live roster.
 	g.Roster = branch
@@ -296,5 +306,83 @@ func TestLostEnrollmentReply(t *testing.T) {
 		if len(open(name).Group("default").Roster.Decisions) != 1 {
 			t.Fatal("duplicate or missing enrollment")
 		}
+	}
+}
+
+// Recreate the c8790fe catalog envelope with fresh keys and a real age value.
+// A pending edit, read before enrollment, commits after the membership change.
+func TestVersionOneEnrollmentBoundary(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := legacy.Vaults["default"]
+	r := Fork(nil)
+	r.Name = "old"
+	id, err := legacy.Put([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Fields["value"] = id
+	if err = v.Append(r, legacy.Device); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{"Version": 1, "Signing": legacy.Signing, "Groups": map[string]any{}, "Device": legacy.Device, "Vaults": legacy.Vaults})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := crypt.Encrypt(raw, []age.Recipient{legacy.Key.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{"identity": []byte(legacy.Key.String() + "\n"), catalog: encrypted, id + ".age": legacy.pending[id]} {
+		if err = os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func() *Store {
+		s, e := Open(dir)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+	writer, admin := open(), open()
+	edits := writer.Vaults["default"]
+	change := Fork(edits.Revisions[r.ID])
+	change.Description = "after"
+	if err = edits.Append(change, writer.Device); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = admin.Decide(admin.Group("default"), peer.Member(), false); err != nil {
+		t.Fatal(err)
+	}
+	if err = admin.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.CommitEntries(edits, []*Revision{change}); err != nil {
+		t.Fatal(err)
+	}
+	got := open()
+	records := got.Vaults["default"].Revisions
+	h := historyAccess{principal: peer.Fingerprint()}
+	if got.Version != 2 || h.allows(records[r.ID]) || !h.allows(records[change.ID]) {
+		t.Fatal("wrong history eligibility across enrollment")
+	}
+	value, err := got.Value(records[r.ID].Fields["value"])
+	if err != nil || string(value) != "fixture" {
+		t.Fatal("lost old field")
 	}
 }

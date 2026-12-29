@@ -17,12 +17,14 @@ type Vault struct {
 	ID        string
 	NoHistory bool
 	Revisions map[string]*Revision
+	audience  []string // local snapshot at creation, never taken from an inventory
 	heads     map[string][]*Revision
 	names     map[string]int
 	prefixes  map[string]int
 }
 type Revision struct {
-	Retained    bool `json:"retained,omitempty"` // inventory-only marker for locally retained history
+	Audience    []string `json:",omitempty"`
+	Retained    bool     `json:"retained,omitempty"` // inventory-only marker for locally retained history
 	Entry       string
 	ID          string
 	Parents     []string
@@ -361,6 +363,7 @@ func (v *Vault) Append(r *Revision, device string) error {
 	}
 	r.ID = ID()
 	r.Device = device
+	r.Audience = v.audience
 	r.Time = time.Now().UTC()
 	r.Parents = nil
 	for _, prev := range v.heads[r.Entry] {

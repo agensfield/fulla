@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-
 	"io"
 	"maps"
 	"slices"
@@ -36,6 +35,8 @@ func (c channel) recv(dst any) error {
 		switch problem.Failure {
 		case "peer.trust_mismatch", "peer.unauthorized", "peer.invalid", "peer.vault_mismatch":
 			return untrusted()
+		case "protocol.unsupported":
+			return protocolMismatch()
 		case "store.locked", "store.changed":
 			return fault.New("sync.busy", "remote changed during exchange; retry")
 		case "peer.disputed_removal":
@@ -85,11 +86,14 @@ func (s *Store) answer(h handshake, challenge []byte, role string) ([]byte, erro
 	}
 	return ed25519.Sign(s.Signing, transcript(h, role, string(plain))), nil
 }
+func protocolMismatch() error {
+	return fault.New("protocol.unsupported", "update Fulla on both machines to the same build")
+}
 func untrusted() error {
 	return fault.New("peer.trust_mismatch", "verify both fingerprints and vault membership")
 }
-func check(g *Group, local, remote string) error {
-	members, e := g.Roster.Active()
+func check(g *Group, local, remote string, previous lineage) error {
+	members, e := g.Roster.evaluate(previous)
 	if e != nil {
 		return e
 	}
@@ -103,15 +107,45 @@ type receipt struct {
 	OK     bool
 	Remote bool
 }
+type MembershipChange struct {
+	Direction   string `json:"direction"`
+	Action      string `json:"action"`
+	Fingerprint string `json:"fingerprint"`
+	By          string `json:"by"`
+}
+
+func difference(from, to Roster, direction string) []MembershipChange {
+	seen := map[string]bool{}
+	for _, d := range to.Decisions {
+		seen[d.key()] = true
+	}
+	var changes []MembershipChange
+	for _, d := range from.Decisions {
+		if seen[d.key()] {
+			continue
+		}
+		action := "introduce"
+		if d.Change.Remove {
+			action = "retire"
+		} else if d.Change.Successor {
+			action = "rotate"
+		}
+		changes = append(changes, MembershipChange{direction, action, d.Change.Subject.Fingerprint(), d.Change.By})
+	}
+	return changes
+}
+
 type Exchange struct {
-	Peer      string   `json:"peer"`
-	Dry       bool     `json:"dry_run"`
-	Push      []Change `json:"push"`
-	Pull      []Change `json:"pull"`
-	Conflicts []string `json:"conflicts"`
-	Local     bool     `json:"local_applied"`
-	Remote    bool     `json:"remote_applied"`
-	Uncertain bool     `json:"remote_uncertain"`
+	Withheld   int                `json:"history_withheld"`
+	Membership []MembershipChange `json:"membership,omitempty"`
+	Peer       string             `json:"peer"`
+	Dry        bool               `json:"dry_run"`
+	Push       []Change           `json:"push"`
+	Pull       []Change           `json:"pull"`
+	Conflicts  []string           `json:"conflicts"`
+	Local      bool               `json:"local_applied"`
+	Remote     bool               `json:"remote_applied"`
+	Uncertain  bool               `json:"remote_uncertain"`
 }
 type Change struct {
 	Action   string `json:"action"`
@@ -136,7 +170,10 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	if e := c.recv(&req); e != nil {
 		return e
 	}
-	if req.Protocol != "fulla/1" || !req.From.valid() || req.Expected != s.Fingerprint() || !validID(req.Nonce) {
+	if req.Protocol != "fulla/2" {
+		return protocolMismatch()
+	}
+	if !req.From.valid() || req.Expected != s.Fingerprint() || !validID(req.Nonce) {
 		return untrusted()
 	}
 	v, e := s.Vault(req.Vault)
@@ -176,6 +213,7 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	if e = c.recv(&offered); e != nil {
 		return e
 	}
+	original := g.Roster
 	before := len(g.Roster.Decisions)
 	if joining {
 		g.Roster = offered
@@ -183,7 +221,8 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	} else if e = g.Roster.Merge(offered); e != nil {
 		return e
 	}
-	if e = check(g, s.Fingerprint(), fp); e != nil {
+	previous := lineage{}
+	if e = check(g, s.Fingerprint(), fp, previous); e != nil {
 		return e
 	}
 	accepted := g.Accept == fp
@@ -193,7 +232,10 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 	} else if g.Roster.replacement(fp) && !slices.Contains(g.Approved, fp) {
 		return untrusted()
 	}
-	if e = c.send(g.Roster); e != nil {
+	if joining {
+		original = g.Roster
+	}
+	if e = c.send(original); e != nil {
 		return e
 	}
 	changed := joining || accepted || before != len(g.Roster.Decisions)
@@ -202,10 +244,11 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 		if e = c.recv(&theirs); e != nil {
 			return e
 		}
-		if e = c.send(v.inventory(false)); e != nil {
+		send := historyAccess{previous.principal(fp), false}
+		if e = c.send(v.inventory(send)); e != nil {
 			return e
 		}
-		merged, plan, e := reconcile(v, theirs, false, req.History)
+		merged, plan, e := reconcile(v, theirs, send, historyAccess{previous.principal(s.Fingerprint()), req.History})
 		if e != nil {
 			return e
 		}
@@ -220,6 +263,14 @@ func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
 		}
 		changed = changed || len(plan.Pull) > 0 || len(merged.Revisions) != len(v.Revisions)
 		s.Vaults[req.Vault] = merged
+		n := len(merged.Revisions) + len(g.Roster.Decisions)
+		if len(plan.Push) == 0 && len(offered.Decisions) == len(g.Roster.Decisions) && g.Observed[fp] != n {
+			if g.Observed == nil {
+				g.Observed = map[string]int{}
+			}
+			g.Observed[fp] = n
+			changed = true
+		}
 	}
 	var ready bool
 	if e = c.recv(&ready); e != nil || !ready {
@@ -241,11 +292,11 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	g := s.Group(vault)
 	fp := route.Fingerprint
 	if !enroll {
-		if e := check(g, s.Fingerprint(), fp); e != nil {
+		if e := check(g, s.Fingerprint(), fp, nil); e != nil {
 			return result, e
 		}
 	}
-	req := greeting{"fulla/1", vault, s.Member(), fp, ID(), enroll, dry, history}
+	req := greeting{"fulla/2", vault, s.Member(), fp, ID(), enroll, dry, history}
 	if e := c.send(req); e != nil {
 		return result, e
 	}
@@ -286,10 +337,12 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	if e = c.recv(&other); e != nil {
 		return result, e
 	}
+	original := g.Roster
 	if e = g.Roster.Merge(other); e != nil {
 		return result, e
 	}
-	if e = check(g, s.Fingerprint(), fp); e != nil {
+	previous := lineage{}
+	if e = check(g, s.Fingerprint(), fp, previous); e != nil {
 		return result, e
 	}
 	if repin {
@@ -304,7 +357,8 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	}
 	changed := enroll || before != len(g.Roster.Decisions)
 	if !enroll {
-		if e = c.send(v.inventory(history)); e != nil {
+		send := historyAccess{previous.principal(fp), history}
+		if e = c.send(v.inventory(send)); e != nil {
 			return result, e
 		}
 		var theirs *Vault
@@ -312,11 +366,12 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 			return result, e
 		}
 		var merged *Vault
-		merged, result, e = reconcile(v, theirs, history, false)
+		merged, result, e = reconcile(v, theirs, send, historyAccess{previous.principal(s.Fingerprint()), false})
 		if e != nil {
 			return result, e
 		}
-		changed = changed || len(merged.Revisions) != len(v.Revisions)
+		result.Membership = append(difference(original, other, "push"), difference(other, original, "pull")...)
+		changed = changed || len(result.Pull) > 0 || len(merged.Revisions) != len(v.Revisions)
 		if !dry {
 			if e = s.sendValues(c, v, result.Push, h.To); e != nil {
 				return result, e
@@ -375,14 +430,26 @@ func partial(result Exchange) error {
 	return e
 }
 
-// Send only causal links for prior versions unless the sender explicitly
-// opts in. The empty field map tells the other side it cannot request a value.
-func (v *Vault) inventory(history bool) *Vault {
+// Eligibility follows the author's view of membership, never wall time.
+// The same check applies to relayed values and both connection directions.
+type historyAccess struct {
+	principal string
+	backfill  bool
+}
+
+func (h historyAccess) allows(r *Revision) bool {
+	return r != nil && !r.Retained && hasHistory(r) && (h.backfill || slices.Contains(r.Audience, h.principal))
+}
+func (r *Revision) link() *Revision {
+	return &Revision{ID: r.ID, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted}
+}
+func (v *Vault) inventory(send historyAccess) *Vault {
 	out := *v
 	out.Revisions = maps.Clone(v.Revisions)
 	for id, r := range out.Revisions {
-		if !v.IsHead(r) && !history {
-			out.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted, Retained: len(r.Fields) > 0 || (r.Deleted && r.Name != "")}
+		if !v.IsHead(r) && !send.allows(r) {
+			out.Revisions[id] = r.link()
+			out.Revisions[id].Retained = hasHistory(r)
 		}
 	}
 	return &out
@@ -390,7 +457,7 @@ func (v *Vault) inventory(history bool) *Vault {
 func hasHistory(r *Revision) bool {
 	return r != nil && (r.Retained || len(r.Fields) > 0 || r.Deleted && r.Name != "")
 }
-func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, Exchange, error) {
+func reconcile(local, remote *Vault, send, receive historyAccess) (*Vault, Exchange, error) {
 	result := Exchange{Push: []Change{}, Pull: []Change{}, Conflicts: []string{}}
 	if remote == nil || local.ID != remote.ID || remote.Index() != nil {
 		return nil, result, untrusted()
@@ -399,7 +466,7 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 	merged.Revisions = maps.Clone(local.Revisions)
 	for id, r := range remote.Revisions {
 		if prior := local.Revisions[id]; prior != nil {
-			if prior.Entry != r.Entry || !slices.Equal(prior.Parents, r.Parents) {
+			if prior.Entry != r.Entry || prior.Deleted != r.Deleted || prior.Device != r.Device || !slices.Equal(prior.Parents, r.Parents) {
 				return nil, result, untrusted()
 			}
 			continue
@@ -433,7 +500,7 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 			result.Push = append(result.Push, action(remote))
 		}
 	}
-	// Historical values travel only from the initiating machine and are
+	// Eligible historical values travel in either direction and are
 	// never accepted into a no-history vault. Compare availability separately
 	// from ancestry so an existing sparse record can be filled later.
 	for _, id := range slices.Sorted(maps.Keys(merged.Revisions)) {
@@ -442,10 +509,16 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 			continue
 		}
 		ours, theirs := local.Revisions[id], remote.Revisions[id]
-		if sendHistory && !remote.NoHistory && hasHistory(ours) && !hasHistory(theirs) {
+		if hasHistory(ours) && !hasHistory(theirs) && (!send.allows(ours) || remote.NoHistory) {
+			result.Withheld++
+		}
+		if hasHistory(theirs) && !hasHistory(ours) && (!receive.allows(theirs) || local.NoHistory) {
+			result.Withheld++
+		}
+		if !remote.NoHistory && send.allows(ours) && !hasHistory(theirs) {
 			result.Push = append(result.Push, Change{"history", ours.Name, id})
 		}
-		if receiveHistory && !local.NoHistory && hasHistory(theirs) && !hasHistory(ours) {
+		if !local.NoHistory && receive.allows(theirs) && !hasHistory(ours) {
 
 			if err := theirs.Validate(); err != nil {
 				return nil, result, err
@@ -453,7 +526,7 @@ func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, 
 			merged.Revisions[id] = Fork(theirs)
 			result.Pull = append(result.Pull, Change{"history", theirs.Name, id})
 		} else if ours == nil {
-			merged.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted}
+			merged.Revisions[id] = r.link()
 		}
 	}
 	return &merged, result, nil

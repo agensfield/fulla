@@ -48,6 +48,9 @@ func (im *image) inventory() (Report, []string, error) {
 		report.Vaults[name] = len(v.Heads(false))
 		report.Revisions += len(v.Revisions)
 		for _, r := range v.Revisions {
+			if r.Retained {
+				return report, nil, invalidImage()
+			}
 			if !im.Full && (r.Deleted || len(r.Parents) != 0 || v.Conflict(r)) {
 				return report, nil, invalidImage()
 			}
@@ -65,7 +68,19 @@ func (im *image) inventory() (Report, []string, error) {
 
 func (s *Store) Export(w io.Writer, rs []age.Recipient, full bool, v *Vault, refs []string) (Report, error) {
 	im := image{"fulla/archive/1", time.Now().UTC(), full, s.Vaults}
-	if !full {
+	if full {
+		im.Vaults = make(map[string]*Vault, len(s.Vaults))
+		for name, src := range s.Vaults {
+			dst := *src
+			dst.Revisions = make(map[string]*Revision, len(src.Revisions))
+			for id, r := range src.Revisions {
+				clean := *r
+				clean.Audience = nil
+				dst.Revisions[id] = &clean
+			}
+			im.Vaults[name] = &dst
+		}
+	} else {
 		subset := NewVault(false)
 		im.Vaults = map[string]*Vault{"default": subset}
 		for _, ref := range refs {
@@ -73,11 +88,15 @@ func (s *Store) Export(w io.Writer, rs []age.Recipient, full bool, v *Vault, ref
 			if err != nil {
 				return Report{}, err
 			}
+			if v.Conflict(r) {
+				return Report{}, fault.New("entry.conflict", "resolve name collisions before transfer")
+			}
 			if subset.Revisions[r.ID] != nil {
 				return Report{}, fault.Usage("duplicate export selection")
 			}
 			copy := Fork(r)
 			copy.Parents = nil
+			copy.Audience = nil
 			subset.Revisions[r.ID] = copy
 		}
 		if len(subset.Revisions) == 0 {
@@ -176,6 +195,7 @@ func ReadArchive(src io.Reader, ids []age.Identity, full bool, s *Store, v *Vaul
 	for _, srcVault := range im.Vaults {
 		srcVault.ID = ID()
 		for _, r := range srcVault.Revisions {
+			r.Audience = nil // restore never carries membership
 			for f, id := range r.Fields {
 				r.Fields[f] = replace[id]
 			}
