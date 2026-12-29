@@ -34,6 +34,8 @@ jobs:
           go build -o dist/fulla .
           python3 scripts/acceptance-formula.py
           python3 scripts/acceptance-clipboard.py dist/fulla
+          go build -o dist/sshd ./scripts/acceptance-sshd
+          python3 scripts/acceptance-fleet.py dist/fulla dist/sshd
       - name: Checkout shell pa for the migration fixture
         if: runner.os == 'Linux'
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0

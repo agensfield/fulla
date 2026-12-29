@@ -25,7 +25,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def cmd(args, data=b"", code=0, **more):
         p = subprocess.run(
-            args, env=env | more, input=data, capture_output=True, timeout=25
+            args,
+            check=False,
+            env=env | more,
+            input=data,
+            capture_output=True,
+            timeout=25,
         )
         assert p.returncode == code, (
             args,

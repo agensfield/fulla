@@ -2,6 +2,7 @@
 package store
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -30,6 +31,8 @@ func ID() string {
 func validID(id string) bool { return len(id) == 26 && strings.Trim(id, alphabet) == "" }
 
 type Catalog struct {
+	Signing ed25519.PrivateKey
+	Groups  map[string]*Group
 	Version int
 	Device  string
 	Vaults  map[string]*Vault
@@ -43,8 +46,8 @@ type Store struct {
 	pending map[string][]byte
 }
 
-func (s *Store) Close()              { s.root.Close() }
-func (s *Store) Fingerprint() string { return crypt.Fingerprint(s.Key.Recipient().String()) }
+func (s *Store) Close() { s.root.Close() }
+
 func (s *Store) Vault(name string) (*Vault, error) {
 	v := s.Vaults[name]
 	if v == nil {
@@ -88,7 +91,7 @@ func (s *Store) load() error {
 		return err
 	}
 	defer clear(plain)
-	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || s.Version != 1 || s.Vaults["default"] == nil || !validID(s.Device) {
+	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || s.Version != 1 || len(s.Signing) != ed25519.PrivateKeySize || s.Groups == nil || s.Vaults["default"] == nil || !validID(s.Device) {
 		return fault.New("catalog.unsupported", "invalid or unsupported catalog")
 	}
 	for name, v := range s.Vaults {
@@ -107,7 +110,11 @@ func New() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}, nil
+	_, signing, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Signing: signing, Groups: map[string]*Group{}, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}, nil
 }
 
 // Create also stages a full restore. No usable store exists until the rename.

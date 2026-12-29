@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -127,7 +128,12 @@ func serve(ctx context.Context, connection net.Conn, config *ssh.ServerConfig, b
 				}
 				_ = request.Reply(true, nil)
 				command := exec.CommandContext(ctx, binary, "--store", store, "--non-interactive", "remote", "serve")
-				command.Stdin = channel
+				// An early rejection must reach the SSH client before it closes stdin.
+				input, err := command.StdinPipe()
+				if err != nil {
+					return
+				}
+				go func() { defer input.Close(); _, _ = io.Copy(input, channel) }()
 				command.Stdout = channel
 				command.Stderr = channel.Stderr()
 				code := 0

@@ -10,7 +10,7 @@ import (
 )
 
 var commandGroups = map[string]string{
-	"peer": "add list show rotate remove", "identity": "show rotate", "vault": "list create",
+	"peer": "add accept list show remove", "identity": "show rotate", "vault": "list create",
 	"transfer": "export verify import", "history": "list show restore",
 	"backup": "restore export verify", "remote": "serve",
 }

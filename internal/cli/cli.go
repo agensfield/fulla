@@ -136,6 +136,7 @@ const writeOptions = "stdin from-fd from-file generate length alphabet field-fil
 const recoveryFlags = "identity passphrase passphrase-fd"
 
 var options = map[string]string{
+	"sync": "dry-run", "remote serve": "", "peer add": "host remote-store remote-binary ssh-config expect-fingerprint", "peer accept": "expect-fingerprint", "peer list": "", "peer show": "", "peer remove": "",
 	"migrate":       "source dry-run",
 	"backup export": "full recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags + " full",
 	"transfer export": "all recipient passphrase passphrase-fd output manifest", "transfer verify": recoveryFlags, "transfer import": recoveryFlags,
@@ -207,7 +208,17 @@ func (a *App) dispatch(p invocation) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.HasPrefix(p.Command, "peer ") {
+		return a.peer(p, s, vault)
+	}
 	switch p.Command {
+	case "remote serve":
+		if len(p.Args) > 0 || p.has("json") {
+			return nil, fault.Usage("remote serve owns its streams")
+		}
+		return nil, s.Serve(a.In, a.Out)
+	case "sync":
+		return a.sync(p, s)
 	case "vault create":
 		if len(p.Args) != 1 {
 			return nil, fault.Usage("vault create NAME")
