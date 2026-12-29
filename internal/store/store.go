@@ -102,6 +102,14 @@ func (s *Store) load() error {
 	return nil
 }
 
+func New() (*Store, error) {
+	key, err := age.GenerateX25519Identity()
+	if err != nil {
+		return nil, err
+	}
+	return &Store{Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}, nil
+}
+
 // Create also stages a full restore. No usable store exists until the rename.
 func Create(dir string, build func(*Store) error) error {
 	dst, err := securefs.Canonical(dir, true)
@@ -130,14 +138,15 @@ func Create(dir string, build func(*Store) error) error {
 		return err
 	}
 	defer r.Close()
-	key, err := age.GenerateX25519Identity()
+	s, err := New()
 	if err != nil {
 		return err
 	}
-	if err = securefs.WriteNew(r, "identity", []byte(key.String()+"\n")); err != nil {
+	s.root = r
+	s.Dir = dst
+	if err = securefs.WriteNew(r, "identity", []byte(s.Key.String()+"\n")); err != nil {
 		return err
 	}
-	s := &Store{Dir: dst, root: r, Key: key, pending: make(map[string][]byte), Catalog: &Catalog{Version: 1, Device: ID(), Vaults: map[string]*Vault{"default": NewVault(false)}}}
 	if build != nil {
 		if err = build(s); err != nil {
 			return err

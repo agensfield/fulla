@@ -133,7 +133,12 @@ func (a *App) Main(args []string) (status int) {
 
 const writeOptions = "stdin from-fd from-file generate length alphabet field-file field-fd map description service tag dry-run"
 
+const recoveryFlags = "identity passphrase passphrase-fd"
+
 var options = map[string]string{
+	"migrate":       "source dry-run",
+	"backup export": "full recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags + " full",
+	"transfer export": "all recipient passphrase passphrase-fd output manifest", "transfer verify": recoveryFlags, "transfer import": recoveryFlags,
 	"init": "no-history dry-run", "add": writeOptions, "edit": writeOptions, "move": "dry-run", "remove": "dry-run", "batch": "dry-run",
 	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision dry-run",
 	"search": "all-vaults tag service", "list": "all-vaults tag service", "info": "revision",
@@ -166,6 +171,12 @@ func (a *App) dispatch(p invocation) (any, error) {
 	c, err := config.Resolve(config.Flags{Config: p.value("config"), Store: p.value("store")}, a.Getenv)
 	if err != nil {
 		return nil, err
+	}
+	if p.Command == "migrate" {
+		return a.migrate(p, c.StorePath)
+	}
+	if strings.HasPrefix(p.Command, "transfer ") || strings.HasPrefix(p.Command, "backup ") {
+		return a.archive(p, c.StorePath)
 	}
 	vault := p.value("vault")
 	if vault == "" {
