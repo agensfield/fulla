@@ -1,8 +1,9 @@
 # Native history and proposed entry design
 
-December 30, 2026. [Revision 3](product-spec.md) chooses native history
-and the default vault policy. The file layout, identifiers and field syntax
-below are proposals. The prototype still addresses entries by file path.
+December 30, 2026. [Revision 4](product-spec.md) chooses native history,
+vault defaults, stable IDs, short references and flat fields. The storage
+layout, ID encoding and invocation examples below are design proposals.
+The prototype still addresses entries by file path.
 
 ## One question drives the design
 
@@ -51,10 +52,10 @@ after publication and an interrupted retry.
 
 The catalog scales with the number of entries. Test its cost at hundreds and
 thousands of names before adding an index. Keep names and descriptions out of
-public logs. Decide whether to encrypt the local catalog before fixing the
-format. Validate that a machine can recover values using standard age tools.
+public logs. Measure the encrypted catalog first. Batch a sync into one catalog
+publication per vault. Validate that a machine can recover values using standard age tools.
 
-## Proposed address and record
+## Addresses and records
 
 Treat a credential as the unit that rotates, syncs and restores together.
 Use a short, editable name within a vault, such as `ci/publish`. Include the
@@ -96,6 +97,29 @@ A single-value entry remains usable as `fulla run --env TOKEN=ci/token -- deploy
 Before fixing syntax, exercise literal names containing `@`, `::` or `=`.
 Migration must preserve such names, with an unambiguous way to address them.
 Import each pa entry independently. Never infer field groupings from paths.
+
+## Combining credentials in one invocation
+
+Proposed behavior for a task that needs two records and one extra field:
+
+```sh
+fulla run --inject ci/publish --inject staging/db \
+  --env ALERT_TOKEN=alerts::token -- ./release
+```
+
+Resolve against one catalog snapshot. Expand only explicitly mapped fields.
+Reject duplicate destinations across all sources and report both references.
+Validate every selection before launching anything. A missing field, conflict
+or bad destination prevents the entire launch. A proposed `run --dry-run`
+shows references, revisions and destinations, excluding values. It cannot
+guarantee that a value will decrypt or fit its destination.
+
+An agent can pass an explicit shell for a chain. The injected environment
+is available to all descendants unless the child removes it. Use separate
+invocations when different steps need different secrets. Keep shell parsing
+out of Fulla. For environment delivery, never interpolate values into argv.
+Release the local lock before starting a potentially long command. An edit
+during a run affects the next invocation. No persistent shell exports needed.
 
 ## Review before freezing the format
 

@@ -1,6 +1,6 @@
 # Fulla Product Spec
 
-## Revision 3 · December 30, 2026
+## Revision 4 · December 30, 2026
 
 These December decisions take precedence over conflicting clauses in the
 historical baseline. The prototype at `e24c95d` still uses the earlier model.
@@ -25,6 +25,25 @@ for one use without resolving the conflict. Unrelated entries stay usable.
 
 Target unattended, full-access agents. Sandboxed execution is outside the
 support matrix. Distinguish permission denial from lock contention.
+
+### Entries and discovery
+
+A credential has a permanent ID across renames and peers. Machine output
+includes the full ID. Accept unambiguous short references such as
+`@7km3w2df`. A revision has its own ID. Selecting a specific version must
+remain distinct from following a credential through updates.
+
+Keep single-value commands short. Support flat named fields with exact byte
+values and one revision per credential. Select a field by `name::field` or
+`@id::field`. Read related fields from the same revision. Require explicit
+selection for a multi-field read. Provide `run --inject` to supply explicitly
+configured environment mappings together.
+
+Make `search` a first-class command. Search names, descriptions, tags, service
+and field names without searching secret values. Give interactive terminals
+distinctive, compact, width-aware output. Keep raw data and machine output
+free of decoration. Prefer encrypted metadata if measured discovery remains
+fast. The storage format remains open.
 
 ### What a provisioned agent can do
 
@@ -64,18 +83,20 @@ report pending propagation separately.
 ### What survives
 
 Migrate from Git and non-Git `pa` stores into a separate verified store. Preview
-the inventory, preserve exact values, surface divergent same-name entries, and
-leave sources and their Git history intact. Shell interoperability after
-migration and importing old Git history are outside the requirement.
+all sources together. Coalesce identical names with identical values, retain
+distinct names and surface divergent same-name values with their source
+labels. Account for every source entry, preserve exact bytes and leave the
+original stores and their Git history intact. Shell interoperability
+after migration and importing old Git history are outside the requirement.
 
 Keep ordinary age-readable ciphertext and support recovering an older or
 deleted value months later. Avoid complete snapshots on ordinary
 writes. An explicit no-history mode retains no automatic old values.
 Sync must remember deletions separately from retained values. Keep
-explicit disaster recovery and scoped
-recovery exports. Record durable evidence where trust or recovery depends on
-it. Use one small metadata layout, refuse incompatible writes, and require
-migration fixtures when a format actually changes.
+explicit disaster recovery and scoped recovery exports. Record durable
+evidence where trust or recovery depends on it. Use one small metadata
+layout, refuse incompatible writes, and require migration fixtures when a
+format actually changes.
 
 ### Delivery
 
