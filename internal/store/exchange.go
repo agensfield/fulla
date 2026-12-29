@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 
 	"io"
 	"maps"
@@ -29,7 +30,20 @@ func (c channel) send(msg any) error {
 	return writeBlock(c.out, b)
 }
 func (c channel) recv(dst any) error {
-	b, e := readBlock(c.in)
+	b, e := readLimitedBlock(c.in, crypt.MaxEntryBytes+1<<20)
+	var problem struct{ Failure string }
+	if len(b) > 0 && b[0] == '{' && json.Unmarshal(b, &problem) == nil && problem.Failure != "" {
+		switch problem.Failure {
+		case "peer.trust_mismatch", "peer.unauthorized", "peer.invalid", "peer.vault_mismatch":
+			return untrusted()
+		case "store.locked", "store.changed":
+			return fault.New("sync.busy", "remote changed during exchange; retry")
+		case "peer.disputed_removal":
+			return fault.New("peer.disputed_removal", "incompatible membership decisions; review peers")
+		default:
+			return fault.New("sync.remote_failed", "remote could not complete the exchange; check remote doctor")
+		}
+	}
 	if e != nil || json.Unmarshal(b, dst) != nil {
 		return fault.New("sync.interrupted", "peer closed the session or sent an invalid message")
 	}
@@ -37,12 +51,12 @@ func (c channel) recv(dst any) error {
 }
 
 type greeting struct {
-	Protocol    string
-	Vault       string
-	From        Member
-	Expected    string
-	Nonce       string
-	Enroll, Dry bool
+	Protocol             string
+	Vault                string
+	From                 Member
+	Expected             string
+	Nonce                string
+	Enroll, Dry, History bool
 }
 type handshake struct {
 	Request   greeting
@@ -106,7 +120,17 @@ type Change struct {
 }
 
 // Serve handles a single authenticated stdio session inside an SSH connection.
-func (s *Store) Serve(in io.Reader, out io.Writer) error {
+func (s *Store) Serve(in io.Reader, out io.Writer) (err error) {
+	defer func() {
+		if err != nil {
+			code := "sync.remote_failed"
+			var problem *fault.Error
+			if errors.As(err, &problem) {
+				code = problem.Code
+			}
+			_ = (channel{out: out}).send(struct{ Failure string }{code})
+		}
+	}()
 	c := channel{in, out}
 	var req greeting
 	if e := c.recv(&req); e != nil {
@@ -122,7 +146,8 @@ func (s *Store) Serve(in io.Reader, out io.Writer) error {
 	g := s.Group(req.Vault)
 	fp := req.From.Fingerprint()
 	joining := req.Enroll && g.Accept == fp && len(v.Revisions) == 0 && len(g.Roster.Decisions) == 0
-	if !joining {
+	rejoin := req.Enroll && g.Rejoin && g.Accept == fp
+	if !joining && !rejoin {
 		members, e := g.Roster.Active()
 		if e != nil || !members[s.Fingerprint()].valid() {
 			return untrusted()
@@ -167,19 +192,23 @@ func (s *Store) Serve(in io.Reader, out io.Writer) error {
 	if e = check(g, s.Fingerprint(), fp); e != nil {
 		return e
 	}
+	if rejoin {
+		g.Rejoin = false
+		g.Accept = ""
+	}
 	if e = c.send(g.Roster); e != nil {
 		return e
 	}
-	changed := joining || before != len(g.Roster.Decisions)
+	changed := joining || rejoin || before != len(g.Roster.Decisions)
 	if !req.Enroll {
 		var theirs *Vault
 		if e = c.recv(&theirs); e != nil {
 			return e
 		}
-		if e = c.send(v); e != nil {
+		if e = c.send(v.inventory(false)); e != nil {
 			return e
 		}
-		merged, plan, e := reconcile(v, theirs)
+		merged, plan, e := reconcile(v, theirs, false, req.History)
 		if e != nil {
 			return e
 		}
@@ -192,7 +221,7 @@ func (s *Store) Serve(in io.Reader, out io.Writer) error {
 		if e = s.sendValues(c, v, plan.Push, req.From); e != nil {
 			return e
 		}
-		changed = changed || len(merged.Revisions) != len(v.Revisions)
+		changed = changed || len(plan.Pull) > 0 || len(merged.Revisions) != len(v.Revisions)
 		s.Vaults[req.Vault] = merged
 	}
 	var ready bool
@@ -209,7 +238,7 @@ func (s *Store) Serve(in io.Reader, out io.Writer) error {
 
 // ExchangeWith works with one outgoing route. Either endpoint can have
 // pending edits. No lock spans a network read.
-func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, route Route, enroll, dry bool) (result Exchange, err error) {
+func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, route Route, enroll, dry, history bool) (result Exchange, err error) {
 	c := channel{in, out}
 	v := s.Vaults[vault]
 	g := s.Group(vault)
@@ -219,7 +248,7 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 			return result, e
 		}
 	}
-	req := greeting{"fulla/1", vault, s.Member(), fp, ID(), enroll, dry}
+	req := greeting{"fulla/1", vault, s.Member(), fp, ID(), enroll, dry, history}
 	if e := c.send(req); e != nil {
 		return result, e
 	}
@@ -270,7 +299,7 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	}
 	changed := enroll || before != len(g.Roster.Decisions)
 	if !enroll {
-		if e = c.send(v); e != nil {
+		if e = c.send(v.inventory(history)); e != nil {
 			return result, e
 		}
 		var theirs *Vault
@@ -278,7 +307,7 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 			return result, e
 		}
 		var merged *Vault
-		merged, result, e = reconcile(v, theirs)
+		merged, result, e = reconcile(v, theirs, history, false)
 		if e != nil {
 			return result, e
 		}
@@ -310,6 +339,14 @@ func (s *Store) ExchangeWith(in io.Reader, out io.Writer, vault, alias string, r
 	}
 	result.Remote = ack.Remote
 	result.Uncertain = false
+	if !enroll && !dry {
+		n := len(s.Vaults[vault].Revisions) + len(g.Roster.Decisions)
+		if n != route.Acknowledged {
+			route.Acknowledged = n
+			g.Routes[alias] = route
+			changed = true
+		}
+	}
 	if changed && !dry {
 		if e = s.Commit(); e != nil {
 			if result.Remote {
@@ -328,7 +365,19 @@ func partial(result Exchange) error {
 	return e
 }
 
-func reconcile(local, remote *Vault) (*Vault, Exchange, error) {
+// Send only causal links for prior versions unless the sender explicitly
+// opts in. The empty field map tells the other side it cannot request a value.
+func (v *Vault) inventory(history bool) *Vault {
+	out := *v
+	out.Revisions = maps.Clone(v.Revisions)
+	for id, r := range out.Revisions {
+		if !v.IsHead(r) && !history {
+			out.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents, Deleted: r.Deleted, Retained: len(r.Fields) > 0}
+		}
+	}
+	return &out
+}
+func reconcile(local, remote *Vault, sendHistory, receiveHistory bool) (*Vault, Exchange, error) {
 	result := Exchange{Push: []Change{}, Pull: []Change{}, Conflicts: []string{}}
 	if remote == nil || local.ID != remote.ID || remote.Index() != nil {
 		return nil, result, untrusted()
@@ -371,10 +420,27 @@ func reconcile(local, remote *Vault) (*Vault, Exchange, error) {
 			result.Push = append(result.Push, action(remote))
 		}
 	}
-	for id, r := range merged.Revisions {
-		if local.Revisions[id] == nil && !merged.IsHead(r) {
-			r.Fields = nil
-			r.Env = nil
+	// Historical values travel only from the initiating machine and are
+	// never accepted into a no-history vault. Compare availability separately
+	// from ancestry so an existing sparse record can be filled later.
+	for _, id := range slices.Sorted(maps.Keys(merged.Revisions)) {
+		r := merged.Revisions[id]
+		if merged.IsHead(r) {
+			continue
+		}
+		ours, theirs := local.Revisions[id], remote.Revisions[id]
+		if sendHistory && !remote.NoHistory && ours != nil && len(ours.Fields) > 0 && (theirs == nil || (!theirs.Retained && len(theirs.Fields) == 0)) {
+			result.Push = append(result.Push, Change{"history", ours.Name, id})
+		}
+		if receiveHistory && !local.NoHistory && theirs != nil && len(theirs.Fields) > 0 && (ours == nil || len(ours.Fields) == 0) {
+
+			if err := theirs.Validate(); err != nil {
+				return nil, result, err
+			}
+			merged.Revisions[id] = Fork(theirs)
+			result.Pull = append(result.Pull, Change{"history", theirs.Name, id})
+		} else if ours == nil {
+			merged.Revisions[id] = &Revision{ID: id, Entry: r.Entry, Device: r.Device, Parents: r.Parents}
 		}
 	}
 	return &merged, result, nil
@@ -407,7 +473,7 @@ func (s *Store) receiveValues(c channel, v *Vault, changes []Change) error {
 	for _, ch := range changes {
 		r := v.Revisions[ch.Revision]
 		for _, f := range slices.Sorted(maps.Keys(r.Fields)) {
-			b, e := readBlock(c.in)
+			b, e := readLimitedBlock(c.in, crypt.MaxEntryBytes+1<<20)
 			if e != nil {
 				return e
 			}

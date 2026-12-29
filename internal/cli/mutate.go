@@ -3,13 +3,14 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"strings"
+
 	"github.com/agensfield/fulla/internal/config"
 	"github.com/agensfield/fulla/internal/crypt"
 	"github.com/agensfield/fulla/internal/fault"
 	"github.com/agensfield/fulla/internal/store"
-	"io"
-	"os"
-	"strings"
 )
 
 // A batch is a list of ordinary argument arrays. No shell, second parser,
@@ -107,6 +108,7 @@ func (a *App) mutate(p invocation, c *config.Resolved, s *store.Store, v *store.
 		}
 	}
 	rows := []object{}
+	var edits []*store.Revision
 	used := map[string]bool{}
 	for i, op := range ops {
 		r, e := a.change(op, c, s, v, dry, used)
@@ -124,9 +126,10 @@ func (a *App) mutate(p invocation, c *config.Resolved, s *store.Store, v *store.
 			row["revision"] = r.ID
 		}
 		rows = append(rows, row)
+		edits = append(edits, r)
 	}
 	if !dry {
-		if err = s.Commit(); err != nil {
+		if err = s.CommitEntries(v, edits); err != nil {
 			return nil, err
 		}
 	}
@@ -159,6 +162,11 @@ func (a *App) change(p invocation, c *config.Resolved, s *store.Store, v *store.
 		old, err = v.Lookup(ref, p.value("revision"), restore)
 		if err != nil {
 			return nil, err
+		}
+		if p.Command == "resolve" && p.value("heads") != v.Expected(old.Entry) {
+			e := fault.New("entry.stale", "review history and provide --heads with the current revision IDs")
+			e.Details["heads"] = v.Expected(old.Entry)
+			return nil, e
 		}
 		if p.Command == "resolve" && (!v.IsHead(old) || !v.Conflict(old)) {
 			return nil, fault.Usage("select a conflicting head revision")

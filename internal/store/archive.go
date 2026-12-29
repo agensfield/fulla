@@ -120,8 +120,11 @@ func writeBlock(w io.Writer, b []byte) error {
 	return err
 }
 func readBlock(r io.Reader) ([]byte, error) {
+	return readLimitedBlock(r, crypt.MaxEntryBytes)
+}
+func readLimitedBlock(r io.Reader, limit uint32) ([]byte, error) {
 	var n uint32
-	if binary.Read(r, binary.BigEndian, &n) != nil || n > crypt.MaxEntryBytes {
+	if binary.Read(r, binary.BigEndian, &n) != nil || n > limit {
 		return nil, invalidImage()
 	}
 	b := make([]byte, n)

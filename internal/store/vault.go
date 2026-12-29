@@ -20,6 +20,7 @@ type Vault struct {
 	heads     map[string][]*Revision
 }
 type Revision struct {
+	Retained    bool `json:"retained,omitempty"` // inventory-only marker for locally retained history
 	Entry       string
 	ID          string
 	Parents     []string
@@ -66,7 +67,7 @@ func ValidName(name string) bool {
 }
 func (r *Revision) Validate() error {
 	bad := fault.New("entry.invalid", "invalid name, field, mapping or metadata")
-	if !ValidName(r.Name) || !clean(r.Service) || !clean(r.Description) || (!r.Deleted && len(r.Fields) == 0) {
+	if !ValidName(r.Name) || !clean(r.Service) || !clean(r.Description) || (r.Deleted != (len(r.Fields) == 0)) {
 		return bad
 	}
 	for _, t := range r.Tags {
@@ -90,7 +91,8 @@ func (r *Revision) Validate() error {
 // A head has no descendant in this catalog. Keep concurrent heads until a
 // resolution explicitly names all of them. Never infer ordering from time.
 func (v *Vault) Index() error {
-	parents := map[string]bool{}
+	children := map[string]int{}
+	var queue []string
 	bad := fault.New("catalog.invalid", "invalid revision ancestry")
 	for id, r := range v.Revisions {
 		if r == nil || !validID(id) || id != r.ID || !validID(r.Entry) || !validID(r.Device) {
@@ -100,19 +102,39 @@ func (v *Vault) Index() error {
 			if prev := v.Revisions[p]; prev == nil || prev.Entry != r.Entry || p == id {
 				return bad
 			}
-			parents[p] = true
+			children[p]++
 		}
 	}
 	v.heads = map[string][]*Revision{}
 	for id, r := range v.Revisions {
-		if !parents[id] {
+		if children[id] == 0 {
+			queue = append(queue, id)
 			if err := r.Validate(); err != nil {
 				return err
 			}
 			v.heads[r.Entry] = append(v.heads[r.Entry], r)
 		}
 	}
+	for i := 0; i < len(queue); i++ {
+		for _, p := range v.Revisions[queue[i]].Parents {
+			children[p]--
+			if children[p] == 0 {
+				queue = append(queue, p)
+			}
+		}
+	}
+	if len(queue) != len(v.Revisions) {
+		return bad
+	}
 	return nil
+}
+func (v *Vault) Expected(entry string) string {
+	ids := []string{}
+	for _, head := range v.heads[entry] {
+		ids = append(ids, head.ID)
+	}
+	slices.Sort(ids)
+	return strings.Join(ids, ",")
 }
 func (v *Vault) Heads(deleted bool) []*Revision {
 	list := []*Revision{}
@@ -195,16 +217,36 @@ func (v *Vault) Lookup(ref, revision string, deleted bool) (*Revision, error) {
 		}
 		found = chosen
 	} else if len(v.heads[found.Entry]) > 1 {
-		return nil, fault.New("entry.conflict", "select a revision or resolve this conflict")
+		problem := fault.New("entry.conflict", "select a revision or resolve this conflict")
+		problem.Details["heads"] = v.Expected(found.Entry)
+		return nil, problem
 	}
 	if found.Deleted && !deleted {
 		return nil, fault.New("entry.not_found", "entry has been removed")
 	}
 	return found, nil
 }
+
+// An explicit @entry~revision reference pins one credential in a larger request.
+func (v *Vault) Use(ref, revision string) (*Revision, error) {
+	if strings.HasPrefix(ref, "@") && strings.Contains(ref, "~") {
+		if revision != "" {
+			return nil, fault.Usage("select a revision only once")
+		}
+		ref, revision, _ = strings.Cut(ref, "~")
+		if revision == "" {
+			return nil, fault.Usage("missing revision")
+		}
+	}
+	r, err := v.Lookup(ref, revision, false)
+	if err == nil && revision == "" && v.Conflict(r) {
+		return nil, fault.New("entry.ambiguous", "same name on different entries; move or remove by ID")
+	}
+	return r, err
+}
 func (v *Vault) Select(ref, rev string) (*Revision, string, error) {
 	name, field, has := strings.Cut(ref, "::")
-	r, err := v.Lookup(name, rev, false)
+	r, err := v.Use(name, rev)
 	if err != nil {
 		return nil, "", err
 	}

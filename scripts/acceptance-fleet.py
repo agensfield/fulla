@@ -113,6 +113,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     sync("a", "b")
     assert fp["c"] in api("a", "peer", "list")["members"]
     connect("a", "c")
+    assert api("a", "sync", "c", "--history", "-y")["peers"][0]["state"]["push"]
+    assert call("c", "show", "service", "--revision", original) == b"original"
+    assert not api("a", "sync", "c", "--history", "-y")["peers"][0]["state"]["push"]
     call("c", "move", "service", "renamed")
     sync("a", "c")
     assert call("a", "show", "renamed") == b"binary\x00\xff"
@@ -127,14 +130,25 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     call("c", "remove", "other", "-y")
     assert sync("a", "c")["conflicts"]
     call("a", "show", "other", status=1)
-    call("c", "resolve", "other", "--revision", choice, "-y")
+    heads = api("c", "history", "list", "other")["revisions"][0]["heads"]
+    call(
+        "c", "resolve", "other", "--revision", choice, "--heads", choice, "-y", status=1
+    )
+    call("c", "resolve", "other", "--revision", choice, "--heads", heads, "-y")
     sync("a", "c")
     assert call("a", "show", "other") == b"new"
     assert not sync("a", "c")["push"]
+    call("c", "identity", "rotate", "-y")
+    assert call("c", "show", "other") == b"new"
+    call("a", "sync", "c", "-y", status=1)
+    call("c", "peer", "accept", "--expect-fingerprint", fp["a"])
+    fp["c"] = api("c", "identity", "show")["fingerprint"]
+    call("a", "peer", "rotate", "c", "--expect-fingerprint", fp["c"])
+    sync("a", "c")
     call("a", "peer", "remove", "c", "-y")
     sync("a", "b")
     assert fp["c"] not in api("b", "peer", "list")["members"]
     call("b", "sync", "c", "-y", status=1)
     print(
-        "passed: enrollment, preview, relay, current-only join, rename, delete, conflict, retry, removal"
+        "passed: enrollment, preview, relay, current-only join, rename, delete, conflict, retry, rotation, removal"
     )

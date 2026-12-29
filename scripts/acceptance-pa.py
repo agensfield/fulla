@@ -85,7 +85,15 @@ with tempfile.TemporaryDirectory() as tmp:
             run("show", "shared", "--revision", row["revision"])
             == row["sources"][0].encode()
         )
-    run("resolve", "shared", "--revision", conflicts[0]["revision"], "-y")
+    run(
+        "resolve",
+        "shared",
+        "--revision",
+        conflicts[0]["revision"],
+        "--heads",
+        ",".join(sorted(row["revision"] for row in conflicts)),
+        "-y",
+    )
     recovery = home / "key"
     cmd(["age-keygen", "-o", str(recovery)])
     recipient = cmd(["age-keygen", "-y", str(recovery)]).decode().strip()

@@ -30,7 +30,12 @@ type binding struct {
 func plan(p invocation, v *store.Vault) ([]binding, error) {
 	var list []binding
 	seen := map[string]bool{}
+	chosen := map[string]string{}
 	add := func(kind, target string, r *store.Revision, field string) error {
+		if rev := chosen[r.Entry]; rev != "" && rev != r.ID {
+			return fault.Usage("all fields of an entry must use one revision")
+		}
+		chosen[r.Entry] = r.ID
 		if kind == "fd" {
 			fd, e := strconv.Atoi(target)
 			if e != nil || fd < 3 || fd > 255 || strconv.Itoa(fd) != target {
@@ -51,7 +56,7 @@ func plan(p invocation, v *store.Vault) ([]binding, error) {
 		return nil
 	}
 	for _, ref := range p.Flags["inject"] {
-		r, err := v.Lookup(ref, p.value("revision"), false)
+		r, err := v.Use(ref, "")
 		if err != nil {
 			return nil, err
 		}
@@ -72,7 +77,7 @@ func plan(p invocation, v *store.Vault) ([]binding, error) {
 			} else if !ok {
 				return nil, fault.Usage("use DESTINATION=ENTRY[::FIELD]")
 			}
-			r, field, err := v.Select(ref, p.value("revision"))
+			r, field, err := v.Select(ref, "")
 			if err != nil {
 				return nil, err
 			}

@@ -11,7 +11,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"filippo.io/age"
 	"github.com/agensfield/fulla/internal/crypt"
@@ -39,11 +41,12 @@ type Catalog struct {
 }
 type Store struct {
 	*Catalog
-	Dir     string
-	Key     *age.X25519Identity
-	root    *os.Root
-	base    [32]byte
-	pending map[string][]byte
+	Dir        string
+	Key        *age.X25519Identity
+	root       *os.Root
+	base       [32]byte
+	pending    map[string][]byte
+	Transition bool
 }
 
 func (s *Store) Close() { s.root.Close() }
@@ -76,23 +79,43 @@ func (s *Store) load() error {
 	if err != nil {
 		return fault.New("store.uninitialized", "missing or unsafe Fulla identity; use migrate for a pa store")
 	}
-	s.Key, err = age.ParseX25519Identity(strings.TrimSpace(string(b)))
-	clear(b)
-	if err != nil {
-		return fault.New("identity.invalid", "invalid local identity")
+	defer clear(b)
+	keys := strings.Fields(string(b))
+	if len(keys) < 1 || len(keys) > 2 {
+		return fault.New("identity.invalid", "expected local age identity")
 	}
+	s.Transition = len(keys) == 2
 	data, err := securefs.Read(s.root, catalog, crypt.MaxEntryBytes+1<<20)
 	if err != nil {
 		return fault.New("store.invalid", "missing or unsafe catalog")
 	}
 	s.base = sha256.Sum256(data)
-	plain, err := crypt.Decrypt(data, []age.Identity{s.Key})
+	var plain []byte
+	for _, raw := range keys {
+		s.Key, err = age.ParseX25519Identity(raw)
+		if err != nil {
+			return fault.New("identity.invalid", "invalid local identity")
+		}
+		plain, err = crypt.Decrypt(data, []age.Identity{s.Key})
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
 	defer clear(plain)
 	if json.Unmarshal(plain, &s.Catalog) != nil || s.Catalog == nil || s.Version != 1 || len(s.Signing) != ed25519.PrivateKeySize || s.Groups == nil || s.Vaults["default"] == nil || !validID(s.Device) {
 		return fault.New("catalog.unsupported", "invalid or unsupported catalog")
+	}
+	for name, g := range s.Groups {
+		v := s.Vaults[name]
+		if g == nil || g.Routes == nil || v == nil || v.ID != g.Roster.Vault {
+			return fault.New("vault.invalid", "invalid local group")
+		}
+		if _, err := g.Roster.Active(); err != nil {
+			return err
+		}
 	}
 	for name, v := range s.Vaults {
 		if !validLabel(name) || v == nil || !validID(v.ID) || v.Revisions == nil {
@@ -229,18 +252,64 @@ func (s *Store) flush() error {
 // Optimistic readers never hold a lock across input, SSH or a child process.
 // Writers recheck the encrypted snapshot under a crash-released directory lock.
 func (s *Store) Commit() error {
-	obsolete := s.dropHistory()
+	return s.commit(nil, nil, nil)
+}
 
-	data, err := s.encode()
-	if err != nil {
-		return err
-	}
+// Replay only disjoint edits. Their exact input has already been read and
+// encrypted once. A concurrent edit of the same entry requires a new decision.
+func (s *Store) CommitEntries(v *Vault, edits []*Revision) error {
+	return s.commit(nil, nil, func() error {
+		old := s.Key.Recipient().String()
+		if err := s.load(); err != nil {
+			return err
+		}
+		if s.Key.Recipient().String() != old {
+			return changed()
+		}
+		for _, current := range s.Vaults {
+			if current.ID != v.ID {
+				continue
+			}
+			for _, r := range edits {
+				var parents []string
+				for _, head := range current.heads[r.Entry] {
+					parents = append(parents, head.ID)
+				}
+				slices.Sort(parents)
+				if !slices.Equal(parents, r.Parents) {
+					return changed()
+				}
+				if !r.Deleted {
+					if err := current.Available(r.Name, r.Entry); err != nil {
+						return err
+					}
+				}
+				current.Revisions[r.ID] = r
+				current.heads[r.Entry] = []*Revision{r}
+			}
+			return nil
+		}
+		return changed()
+	})
+}
+func changed() error { return fault.New("store.changed", "store changed; re-read before retrying") }
+func (s *Store) commit(obsolete map[string]bool, previous *age.X25519Identity, reload func() error) error {
+
 	dir, err := s.root.Open(".")
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	if err = unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err = unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, unix.EWOULDBLOCK) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return fault.New("store.locked", "another writer is publishing; retry")
 		}
@@ -251,10 +320,30 @@ func (s *Store) Commit() error {
 		return err
 	}
 	if sha256.Sum256(current) != s.base {
-		return fault.New("store.changed", "store changed; re-read before retrying")
+		if reload == nil {
+			return changed()
+		}
+		// Decode into a fresh catalog so missing map keys never survive reload.
+		s.Catalog = nil
+		if err = reload(); err != nil {
+			return err
+		}
+	}
+	if obsolete == nil {
+		obsolete = s.dropHistory()
+	}
+	data, err := s.encode()
+	if err != nil {
+		return err
 	}
 	if err = s.flush(); err != nil {
 		return err
+	}
+	if previous != nil {
+		// Both old and new catalogs remain readable across the single commit point.
+		if err = securefs.Replace(s.root, "identity", []byte(previous.String()+"\n"+s.Key.String()+"\n")); err != nil {
+			return err
+		}
 	}
 	published, err := securefs.ReplacePublished(s.root, catalog, data)
 	if published {
@@ -263,6 +352,12 @@ func (s *Store) Commit() error {
 		if err != nil {
 			return fault.Applied("catalog published but directory sync failed", s.Device)
 		}
+	}
+	if published && (previous != nil || s.Transition) {
+		if err = securefs.Replace(s.root, "identity", []byte(s.Key.String()+"\n")); err != nil {
+			return fault.Applied("active catalog verified; identity cleanup pending", s.Device)
+		}
+		s.Transition = false
 	}
 	if published {
 		for id := range obsolete {

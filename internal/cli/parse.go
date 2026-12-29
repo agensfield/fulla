@@ -24,7 +24,7 @@ func words(names string) map[string]bool {
 }
 
 var booleanFlags = words("passphrase json non-interactive yes help version stdin generate dry-run no-history deep clean-env no-clear all-vaults all full history")
-var valueFlags = words("store config vault from-fd from-file length alphabet env inherit clear-after recipient identity output manifest passphrase-fd expect-fingerprint host remote-store remote-binary ssh-config revision tag service description map field-file field-fd inject fd file input batch source name every")
+var valueFlags = words("store config vault from-fd from-file length alphabet env inherit clear-after recipient identity output manifest passphrase-fd expect-fingerprint host remote-store remote-binary ssh-config heads revision tag service description map field-file field-fd inject fd file input source")
 var repeat = words("env inherit recipient tag map field-file field-fd inject fd file source from-file from-fd")
 var short = map[string]string{"-h": "--help", "-v": "--version", "-i": "--inject", "-y": "--yes", "-n": "--dry-run", "-j": "--json"}
 

@@ -1,0 +1,154 @@
+package store
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/agensfield/fulla/internal/fault"
+)
+
+func TestConcurrentPublication(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "store")
+	if err = Create(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Store {
+		s, e := Open(dir)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+	var writers []*Store
+	for range 10 {
+		writers = append(writers, open())
+	}
+	var group sync.WaitGroup
+	for _, s := range writers {
+		group.Go(func() {
+			v := s.Vaults["default"]
+			r := Fork(nil)
+			r.Name = "item/" + r.Entry
+			id, e := s.Put([]byte(r.Name))
+			if e != nil {
+				t.Error(e)
+				return
+			}
+			r.Fields["value"] = id
+			if e = v.Append(r, s.Device); e != nil {
+				t.Error(e)
+				return
+			}
+			if e = s.CommitEntries(v, []*Revision{r}); e != nil {
+				t.Error(e)
+			}
+		})
+	}
+	group.Wait()
+	a, b := open(), open()
+	if len(a.Vaults["default"].Heads(false)) != 10 {
+		t.Fatal("lost update")
+	}
+	edit := func(s *Store) error {
+		v := s.Vaults["default"]
+		r := Fork(v.Heads(false)[0])
+		r.Description = "edit"
+		if err := v.Append(r, s.Device); err != nil {
+			return err
+		}
+		return s.CommitEntries(v, []*Revision{r})
+	}
+	if err = edit(a); err != nil {
+		t.Fatal(err)
+	}
+	var failure *fault.Error
+	if err = edit(b); !errors.As(err, &failure) || failure.Code != "store.changed" {
+		t.Fatalf("stale edit %v", err)
+	}
+	// Unpublished objects are ignored when opening and reading the old catalog.
+	if err = os.WriteFile(filepath.Join(dir, ID()+".age"), []byte("torn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if len(open().Vaults["default"].Heads(false)) != 10 {
+		t.Fatal("staging became live")
+	}
+}
+func TestMembershipConvergesAcrossConcurrentRemoval(t *testing.T) {
+	fresh := func() *Store {
+		s, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	a, b, x, d := fresh(), fresh(), fresh(), fresh()
+	g := a.Group("default")
+	decide := func(actor, subject *Store, remove bool) {
+		if err := actor.Decide(g, subject.Member(), remove); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decide(a, b, false)
+	branch := g.Roster
+	branch.Decisions = slices.Clone(branch.Decisions)
+	decide(a, x, false)
+	decide(x, d, false)
+	offline := g.Roster
+	g.Roster = branch
+	decide(b, a, true)
+	if err := g.Roster.Merge(offline); err != nil {
+		t.Fatal(err)
+	}
+	members, err := g.Roster.Active()
+	if err != nil || len(members) != 1 {
+		t.Fatal("disputed membership applied")
+	}
+	decide(b, x, false)
+	for range 2 {
+		active, err := g.Roster.Active()
+		if err != nil || !active[d.Fingerprint()].valid() || len(active) != 3 {
+			t.Fatal("order-dependent membership")
+		}
+		slices.Reverse(g.Roster.Decisions)
+	}
+	// Mutually unaware removals cannot be combined into an empty live roster.
+	g.Roster = branch
+	decide(a, b, true)
+	other := g.Roster
+	g.Roster = branch
+	decide(b, a, true)
+	if g.Roster.Merge(other) == nil {
+		t.Fatal("accepted incompatible removals")
+	}
+	members, err = g.Roster.Active()
+	if err != nil || !members[b.Fingerprint()].valid() {
+		t.Fatal("failed merge changed local authority")
+	}
+}
+func TestCycleRejected(t *testing.T) {
+	s, _ := New()
+	v := s.Vaults["default"]
+	a := Fork(nil)
+	a.Name = "name"
+	a.Fields["value"] = ID()
+	if err := v.Append(a, s.Device); err != nil {
+		t.Fatal(err)
+	}
+	b := Fork(a)
+	if err := v.Append(b, s.Device); err != nil {
+		t.Fatal(err)
+	}
+	a.Parents = []string{b.ID}
+	if v.Index() == nil {
+		t.Fatal("cyclic ancestry hid an entry")
+	}
+}

@@ -3,12 +3,13 @@ package store
 import (
 	"crypto/ed25519"
 	"encoding/json"
-	"filippo.io/age"
-	"github.com/agensfield/fulla/internal/crypt"
-	"github.com/agensfield/fulla/internal/fault"
 	"maps"
 	"slices"
 	"strings"
+
+	"filippo.io/age"
+	"github.com/agensfield/fulla/internal/crypt"
+	"github.com/agensfield/fulla/internal/fault"
 )
 
 // Transport addresses are local preferences. Only signed membership decisions
@@ -32,16 +33,18 @@ func (s *Store) Member() Member {
 func (s *Store) Fingerprint() string { return s.Member().Fingerprint() }
 
 type Route struct {
-	Config      string `json:"ssh_config,omitempty"`
-	Host        string `json:"host"`
-	Fingerprint string `json:"fingerprint"`
-	Binary      string `json:"binary,omitempty"`
-	Store       string `json:"store,omitempty"`
+	Acknowledged int    `json:"acknowledged"`
+	Config       string `json:"ssh_config,omitempty"`
+	Host         string `json:"host"`
+	Fingerprint  string `json:"fingerprint"`
+	Binary       string `json:"binary,omitempty"`
+	Store        string `json:"store,omitempty"`
 }
 type Group struct {
 	Roster Roster
 	Routes map[string]Route
 	Accept string
+	Rejoin bool
 }
 type Roster struct {
 	Vault     string
@@ -114,10 +117,11 @@ func (r Roster) Active() (map[string]Member, error) {
 	}
 	members := map[string]Member{r.Founder.Fingerprint(): r.Founder}
 	revoked := map[string][]change{}
+	// Collect public keys first. The reachability pass, not arrival order,
+	// decides which of those signers had authority.
 	for _, d := range r.Decisions {
 		c := d.Change
-		issuer, ok := members[c.By]
-		if !ok || c.Vault != r.Vault || !c.Subject.valid() || !ed25519.Verify(issuer.Verify, c.bytes(), d.Signature) {
+		if c.Vault != r.Vault || !c.Subject.valid() {
 			return nil, bad
 		}
 		fp := c.Subject.Fingerprint()
@@ -127,41 +131,69 @@ func (r Roster) Active() (map[string]Member, error) {
 			members[fp] = c.Subject
 		}
 	}
-	allowed := map[string]bool{r.Founder.Fingerprint(): true}
 	for _, d := range r.Decisions {
 		c := d.Change
-		if c.Remove || !allowed[c.By] {
-			continue
+		signer, ok := members[c.By]
+		if !ok || !ed25519.Verify(signer.Verify, c.bytes(), d.Signature) {
+			return nil, bad
 		}
-		valid := true
-		for _, rem := range revoked[c.By] {
+	}
+	authorized := func(d Decision) bool {
+		for _, rem := range revoked[d.Change.By] {
 			if !slices.Contains(rem.Known, d.key()) {
-				valid = false
+				return false
 			}
 		}
-		if valid {
-			allowed[c.Subject.Fingerprint()] = true
+		return true
+	}
+	allowed := map[string]bool{r.Founder.Fingerprint(): true}
+	for {
+		count := len(allowed)
+		for _, d := range r.Decisions {
+			c := d.Change
+			if !c.Remove && allowed[c.By] && authorized(d) {
+				allowed[c.Subject.Fingerprint()] = true
+			}
+		}
+		if len(allowed) == count {
+			break
+		}
+	}
+	// Do not let incompatible removals strand the last member. Reject the
+	// incoming set intact, before exchanging inventory or persisting anything.
+	for _, d := range r.Decisions {
+		c := d.Change
+		if c.Remove && (!allowed[c.By] || !authorized(d) || c.By == c.Subject.Fingerprint()) {
+			return nil, fault.New("peer.disputed_removal", "incompatible removals; local membership preserved")
 		}
 	}
 	maps.DeleteFunc(members, func(k string, m Member) bool { return !allowed[k] || len(revoked[k]) > 0 })
+	if len(members) == 0 {
+		return nil, bad
+	}
 	return members, nil
 }
 func (r *Roster) Merge(other Roster) error {
 	if r.Vault != other.Vault || r.Founder.Fingerprint() != other.Founder.Fingerprint() {
 		return fault.New("peer.vault_mismatch", "different vault identity")
 	}
+	candidate := *r
+	candidate.Decisions = slices.Clone(r.Decisions)
 	seen := map[string]bool{}
 	for _, d := range r.Decisions {
 		seen[d.key()] = true
 	}
 	for _, d := range other.Decisions {
 		if !seen[d.key()] {
-			r.Decisions = append(r.Decisions, d)
+			candidate.Decisions = append(candidate.Decisions, d)
 			seen[d.key()] = true
 		}
 	}
-	_, err := r.Active()
-	return err
+	if _, err := candidate.Active(); err != nil {
+		return err
+	}
+	*r = candidate
+	return nil
 }
 
 func (g *Group) Address(name string) (string, error) {
@@ -172,4 +204,21 @@ func (g *Group) Address(name string) (string, error) {
 		return name, nil
 	}
 	return "", fault.New("peer.not_found", "use a peer alias or full fingerprint")
+}
+
+// The local revision and membership sets only grow. This watermark measures
+// outbound lag, never remote freshness while a peer is offline.
+func (s *Store) Pending(name string) []string {
+	g := s.Groups[name]
+	out := []string{}
+	if g == nil {
+		return out
+	}
+	for alias, r := range g.Routes {
+		if r.Acknowledged < len(s.Vaults[name].Revisions)+len(g.Roster.Decisions) {
+			out = append(out, alias)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

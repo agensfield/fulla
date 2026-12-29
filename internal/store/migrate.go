@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"github.com/agensfield/fulla/internal/crypt"
-	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/securefs"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/agensfield/fulla/internal/crypt"
+	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/securefs"
 )
 
 type Imported struct {

@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/agensfield/fulla/internal/config"
-	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/store"
-	"golang.org/x/term"
 	"io"
 	"maps"
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/agensfield/fulla/internal/config"
+	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/store"
+	"golang.org/x/term"
 )
 
 var Version = "0.1.0-dev"
@@ -136,14 +137,15 @@ const writeOptions = "stdin from-fd from-file generate length alphabet field-fil
 const recoveryFlags = "identity passphrase passphrase-fd"
 
 var options = map[string]string{
-	"sync": "dry-run", "remote serve": "", "peer add": "host remote-store remote-binary ssh-config expect-fingerprint", "peer accept": "expect-fingerprint", "peer list": "", "peer show": "", "peer remove": "",
+	"identity finalize": "", "identity rotate": "", "peer rotate": "expect-fingerprint",
+	"sync": "dry-run history", "remote serve": "", "peer add": "host remote-store remote-binary ssh-config expect-fingerprint", "peer accept": "expect-fingerprint", "peer list": "", "peer show": "", "peer remove": "",
 	"migrate":       "source dry-run",
 	"backup export": "full recipient passphrase passphrase-fd output", "backup verify": recoveryFlags, "backup restore": recoveryFlags + " full",
 	"transfer export": "all recipient passphrase passphrase-fd output manifest", "transfer verify": recoveryFlags, "transfer import": recoveryFlags,
 	"init": "no-history dry-run", "add": writeOptions, "edit": writeOptions, "move": "dry-run", "remove": "dry-run", "batch": "dry-run",
-	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision dry-run",
+	"show": "revision", "copy": "revision clear-after no-clear", "history list": "", "history show": "revision", "history restore": "revision dry-run", "resolve": "revision heads dry-run",
 	"search": "all-vaults tag service", "list": "all-vaults tag service", "info": "revision",
-	"run":    "env inject fd input file dry-run revision clean-env inherit",
+	"run":    "env inject fd input file dry-run clean-env inherit",
 	"status": "", "doctor": "deep", "identity show": "", "vault list": "", "vault create": "no-history",
 }
 
@@ -212,6 +214,28 @@ func (a *App) dispatch(p invocation) (any, error) {
 		return a.peer(p, s, vault)
 	}
 	switch p.Command {
+	case "identity finalize":
+		if len(p.Args) > 0 || p.has("vault") || !s.Transition {
+			return nil, fault.Usage("requires a pending identity transition")
+		}
+		if err = a.confirm(p, "Keep only the identity that opened this catalog? [y/N] "); err != nil {
+			return nil, err
+		}
+		a.line("Identity finalized.")
+		return object{"fingerprint": s.Fingerprint()}, s.Commit()
+	case "identity rotate":
+		if len(p.Args) > 0 || p.has("vault") {
+			return nil, fault.Usage("identity rotate affects the entire store")
+		}
+		if err := a.confirm(p, "Re-encrypt all history and require peer re-enrollment? [y/N] "); err != nil {
+			return nil, err
+		}
+		old := s.Fingerprint()
+		if err = s.Rotate(); err != nil {
+			return nil, err
+		}
+		a.line("Identity rotated. Re-enroll peers. Credentials themselves are unchanged.\n%s", s.Fingerprint())
+		return object{"previous": old, "fingerprint": s.Fingerprint(), "recipient": s.Key.Recipient().String()}, nil
 	case "remote serve":
 		if len(p.Args) > 0 || p.has("json") {
 			return nil, fault.Usage("remote serve owns its streams")
@@ -264,7 +288,15 @@ func (a *App) dispatch(p invocation) (any, error) {
 		a.heading(vault)
 		a.line("%d entries · %d revisions · %d conflicting heads", count, len(v.Revisions), conflicts)
 		a.line("%q", s.Dir)
-		return object{"vault": vault, "entries": count, "revisions": len(v.Revisions), "conflicts": conflicts, "deep": p.has("deep"), "store_path": s.Dir, "sources": c.Sources}, nil
+		pending := s.Pending(vault)
+		if len(pending) > 0 {
+			a.line("Pending outbound: %s", strings.Join(pending, ", "))
+		}
+		if s.Transition {
+			a.line("Interrupted identity cleanup; run identity finalize")
+		}
+
+		return object{"vault": vault, "entries": count, "revisions": len(v.Revisions), "conflicts": conflicts, "deep": p.has("deep"), "identity_cleanup_pending": s.Transition, "store_path": s.Dir, "pending": pending, "sources": c.Sources}, nil
 	case "list", "info", "search", "history list", "history show":
 		return a.inspect(p, s, v, vault)
 	case "show":
@@ -278,6 +310,19 @@ func (a *App) dispatch(p invocation) (any, error) {
 	case "run":
 		return a.run(p, c, s, v)
 	default:
-		return a.mutate(p, c, s, v)
+		result, err := a.mutate(p, c, s, v)
+		if err != nil || p.has("dry-run") || !c.SyncAfterWrite || len(s.Pending(vault)) == 0 {
+			return result, err
+		}
+		// Publication succeeded independently. A failed push is a warning, so
+		// unattended callers never repeat a committed add as if it had failed.
+		q := invocation{Command: "sync", Flags: map[string][]string{"yes": {"true"}, "vault": {vault}}}
+		if p.has("json") {
+			q.Flags["json"] = []string{"true"}
+		}
+		if _, err = a.sync(q, s); err != nil {
+			return commandResult{data: result, warnings: []any{"saved locally; propagation pending, run fulla sync --yes"}}, nil
+		}
+		return result, nil
 	}
 }

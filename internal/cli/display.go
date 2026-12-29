@@ -3,13 +3,14 @@ package cli
 import (
 	"encoding/base64"
 	"fmt"
-	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/store"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/store"
 )
 
 func (a *App) line(format string, args ...any) { fmt.Fprintf(&a.human, format+"\n", args...) }
@@ -52,7 +53,7 @@ var usage = map[string]string{
 	"edit": "NAME[::FIELD]... [--stdin | --from-file PATH | --field-file KEY=PATH]",
 	"show": "NAME[::FIELD] | REF... --json", "run": "[-i ENTRY] [--env ENV=REF] [--file ENV=REF] [--fd N=REF] [--input REF] -- COMMAND ...",
 	"batch": "MANIFEST.json [--dry-run]", "move": "OLD NEW [OLD NEW ...]", "search": "TEXT [--tag TAG]", "remove": "NAME...", "info": "NAME | @ID",
-	"history restore": "NAME --revision ID", "resolve": "NAME --revision ID", "history list": "NAME",
+	"history restore": "NAME --revision ID", "resolve": "NAME --revision ID --heads ID,ID", "history list": "NAME",
 }
 
 func relative(t time.Time) string {
@@ -69,7 +70,7 @@ func relative(t time.Time) string {
 	}
 }
 func metadata(v *store.Vault, r *store.Revision) object {
-	return object{"id": r.Entry, "short_id": v.Short(r.Entry), "name": r.Name, "revision": r.ID, "parents": r.Parents, "device": r.Device, "updated": r.Time, "description": r.Description, "service": r.Service, "tags": r.Tags, "fields": slices.Sorted(maps.Keys(r.Fields)), "env": r.Env, "deleted": r.Deleted, "conflict": v.Conflict(r)}
+	return object{"heads": v.Expected(r.Entry), "id": r.Entry, "short_id": v.Short(r.Entry), "name": r.Name, "revision": r.ID, "parents": r.Parents, "device": r.Device, "updated": r.Time, "description": r.Description, "service": r.Service, "tags": r.Tags, "fields": slices.Sorted(maps.Keys(r.Fields)), "env": r.Env, "deleted": r.Deleted, "conflict": v.Conflict(r)}
 }
 func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string) (any, error) {
 	if p.Command == "info" || strings.HasPrefix(p.Command, "history") {
@@ -82,11 +83,17 @@ func (a *App) inspect(p invocation, s *store.Store, v *store.Vault, vault string
 				return nil, err
 			}
 			rows := []object{}
+			if v.Conflict(rs[0]) {
+				a.line("Heads  %s", v.Expected(rs[0].Entry))
+			}
 			for _, r := range rs {
 				rows = append(rows, metadata(v, r))
 				suffix := ""
+				if v.IsHead(r) {
+					suffix = " current"
+				}
 				if r.Deleted {
-					suffix = " removed"
+					suffix += " removed"
 				}
 				a.line("%s  %s  %s%s", a.ink(80, r.ID[:10]), relative(r.Time), r.Name, suffix)
 			}

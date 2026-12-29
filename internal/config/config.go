@@ -16,11 +16,12 @@ import (
 )
 
 type File struct {
-	Store      string     `toml:"store"`
-	Editor     []string   `toml:"editor"`
-	Generation Generation `toml:"generation"`
-	Clipboard  Clipboard  `toml:"clipboard"`
-	Run        Run        `toml:"run"`
+	SyncAfterWrite bool       `toml:"sync_after_write"`
+	Store          string     `toml:"store"`
+	Editor         []string   `toml:"editor"`
+	Generation     Generation `toml:"generation"`
+	Clipboard      Clipboard  `toml:"clipboard"`
+	Run            Run        `toml:"run"`
 }
 type Generation struct {
 	Length   int    `toml:"length"`

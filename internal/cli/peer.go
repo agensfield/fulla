@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/store"
 	"maps"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +12,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/store"
 )
 
 func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
@@ -23,7 +24,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		return nil, err
 	}
 	fp := p.value("expect-fingerprint")
-	if p.Command == "peer add" || p.Command == "peer accept" {
+	if p.Command == "peer rotate" || p.Command == "peer add" || p.Command == "peer accept" {
 		b, e := hex.DecodeString(strings.TrimPrefix(fp, "SHA256:"))
 		if e != nil || len(b) != 32 || !strings.HasPrefix(fp, "SHA256:") || fp == s.Fingerprint() {
 			return nil, fault.Interaction("check fulla identity show independently on the other machine and supply --expect-fingerprint SHA256:…")
@@ -31,7 +32,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 	}
 	switch p.Command {
 	case "peer accept":
-		if len(p.Args) > 0 || len(g.Roster.Decisions) != 0 || len(s.Vaults[vault].Revisions) != 0 {
+		if len(p.Args) > 0 || (!g.Rejoin && (len(g.Roster.Decisions) != 0 || len(s.Vaults[vault].Revisions) != 0)) {
 			return nil, fault.Usage("accept requires an empty, unpaired vault")
 		}
 		g.Accept = fp
@@ -69,7 +70,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 		if strings.Trim(alias, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != "" || alias == "" {
 			return nil, fault.Usage("invalid alias")
 		}
-		result, e := contact(s, vault, alias, route, true, false)
+		result, e := contact(s, vault, alias, route, true, false, false)
 		if e != nil {
 			return nil, e
 		}
@@ -83,6 +84,23 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 	m, ok := members[id]
 	if !ok {
 		return nil, fault.New("peer.not_found", "unknown or removed peer")
+	}
+	if p.Command == "peer rotate" {
+		route, ok := g.Routes[alias]
+		if !ok || route.Fingerprint == fp {
+			return nil, fault.Usage("select a route and independently verified new fingerprint")
+		}
+		if err = s.Decide(g, m, true); err != nil {
+			return nil, err
+		}
+		delete(g.Routes, alias)
+		route.Fingerprint = fp
+		result, e := contact(s, vault, alias, route, true, false, false)
+		if e != nil {
+			return nil, e
+		}
+		a.line("Rotated %s", alias)
+		return result, nil
 	}
 	if p.Command == "peer show" {
 		a.line("%s  %s", alias, id)
@@ -100,7 +118,7 @@ func (a *App) peer(p invocation, s *store.Store, vault string) (any, error) {
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
-func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry bool) (store.Exchange, error) {
+func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry, history bool) (store.Exchange, error) {
 	var result store.Exchange
 	if r.Host == "" || strings.HasPrefix(r.Host, "-") || strings.ContainsFunc(r.Host, func(c rune) bool { return unicode.IsControl(c) || unicode.IsSpace(c) }) {
 		return result, fault.Usage("invalid SSH host")
@@ -125,6 +143,7 @@ func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry boo
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	ssh := exec.CommandContext(ctx, "ssh", append(args, "--", r.Host, cmd)...)
+	ssh.WaitDelay = 2 * time.Second
 	stdin, err := ssh.StdinPipe()
 	if err != nil {
 		return result, err
@@ -136,12 +155,14 @@ func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry boo
 	if err = ssh.Start(); err != nil {
 		return result, fault.New("peer.transport", "failed to start OpenSSH")
 	}
-	result, err = s.ExchangeWith(stdout, stdin, vault, alias, r, enroll, dry)
+	result, err = s.ExchangeWith(stdout, stdin, vault, alias, r, enroll, dry, history)
 	stdin.Close()
-	if err != nil {
-		cancel()
-	}
+
 	wait := ssh.Wait()
+	var exit *exec.ExitError
+	if errors.As(wait, &exit) && exit.ExitCode() == 255 && !result.Uncertain && !result.Remote && !result.Local {
+		return result, fault.New("peer.transport", "OpenSSH failed; check host key, connectivity and batch login")
+	}
 	if err == nil && wait != nil {
 		problem := fault.New("peer.transport", "SSH session did not close cleanly")
 		if result.Remote || result.Local {
@@ -154,6 +175,9 @@ func contact(s *store.Store, vault, alias string, r store.Route, enroll, dry boo
 }
 
 func (a *App) sync(p invocation, s *store.Store) (any, error) {
+	if p.has("history") && len(p.Args) != 1 {
+		return nil, fault.Usage("--history requires one named peer")
+	}
 	if len(p.Args) > 1 {
 		return nil, fault.Usage("sync [PEER]")
 	}
@@ -188,7 +212,7 @@ func (a *App) sync(p invocation, s *store.Store) (any, error) {
 			if e != nil {
 				return nil, e
 			}
-			result, e := contact(current, vault, alias, route, false, dry)
+			result, e := contact(current, vault, alias, route, false, dry, p.has("history"))
 			current.Close()
 			row := object{"vault": vault, "peer": alias, "state": result}
 			results = append(results, row)

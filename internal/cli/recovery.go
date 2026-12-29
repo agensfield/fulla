@@ -2,14 +2,15 @@ package cli
 
 import (
 	"encoding/json"
-	"filippo.io/age"
-	"github.com/agensfield/fulla/internal/crypt"
-	"github.com/agensfield/fulla/internal/fault"
-	"github.com/agensfield/fulla/internal/store"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"filippo.io/age"
+	"github.com/agensfield/fulla/internal/crypt"
+	"github.com/agensfield/fulla/internal/fault"
+	"github.com/agensfield/fulla/internal/store"
 )
 
 func (a *App) migrate(p invocation, dir string) (any, error) {
