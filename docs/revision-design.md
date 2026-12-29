@@ -39,8 +39,14 @@ A revision records its entry ID and parent revision IDs. A head is a revision
 with no known child. A deletion is a head without values. Restore makes a
 new descendant. Clocks affect display only. Peers union the ancestry,
 recompute heads and exchange missing current fields over SSH. A receiver
-stores links for unseen older revisions. Historical payloads require an
-explicit push. Local retention follows the receiver's policy.
+stores links for unseen older revisions. Each new revision records which members were active at publication. For
+superseded revisions, ordinary sync sends values only to that audience.
+Signed, authorized identity succession preserves eligibility. A disputed
+succession followed by an independent admission begins a fresh boundary.
+This also works through relays without relying on device clocks. Earlier
+revisions, including version 1 records, require explicit backfill. A
+no-history receiver keeps only ancestry for prior revisions. Restore clears
+the old audience and uses a fresh vault identity.
 
 Two incomparable heads are a conflict. Resolution names every current head
 and selects one of them. The new revision descends from all of them. Different

@@ -7,6 +7,9 @@ and Linux. A single SSH connection moves changes in both directions.
 **Development build.** Use disposable credentials while evaluating this
 rewrite. Keep existing pa stores intact. There is no stable release yet.
 
+**Agents** · Start with `fulla docs agents` or `fulla --skill`. The binary
+includes its own workflow guide. It works offline before initialization.
+
 ## Try it in a fresh shell
 
 Build with Go 1.26. Run from a checkout with a new private store.
@@ -32,14 +35,16 @@ print or forward its inputs. Agents sharing the account have equal access.
 ## Find once, use by ID
 
 ```sh
-fulla search staging --tag staging --json
+fulla search staging --tag staging --limit 6 --json
 fulla info ci/publish
 fulla move ci/publish packages/staging
 fulla history list packages/staging
 ```
 
 Search looks through names, fields, descriptions, tags and services. Put only
-non-secret usage hints there. A name can change. The full ID returned in
+non-secret usage hints there. Exact names rank first, followed by matching
+final path components, prefixes, substrings and other metadata. `data.total`
+counts matches before the limit. A name can change. The full ID returned in
 `data.entries[].id` survives renames and sync. Use `@` followed by that ID in
 automation. An unambiguous prefix of at least eight characters also works.
 
@@ -114,6 +119,20 @@ The rows run in order in one vault. A rejected row publishes nothing.
 `edit --field-file FIELD=PATH` adds or changes a field. Renaming a field
 updates its maps. Removing one drops its maps. Remove the entry explicitly
 to delete the last field. Supplying `--map` on edit replaces the map.
+
+## Share changes
+
+An established member receives subsequent revisions automatically, including
+intermediate edits. Sharing older history requires an explicit backfill.
+A machine that has yet to learn an introduction treats its offline history
+conservatively. See [operations](docs/operations.md) for the precise boundary.
+
+```sh
+fulla sync status
+fulla sync --dry-run
+fulla sync --yes
+fulla run --sync --yes -i ci/deploy -- ./deploy
+```
 
 ## Operate it
 

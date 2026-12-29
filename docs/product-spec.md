@@ -1,6 +1,6 @@
 # Fulla Product Spec
 
-## Revision 5 · December 30, 2026
+## Revision 6 · December 30, 2026
 
 Fulla is a local-first secret manager for humans and unattended agents.
 One Go binary runs on macOS and Linux, arm64 and amd64. An agent can find
@@ -23,9 +23,11 @@ cannot select a vault. An unknown vault fails without creation or fallback.
 Ordinary sync covers all applicable shared vaults. Explicit cross-vault
 search identifies the vault of each result.
 
-New members receive current values and the ancestry needed to sync. Sending
-historical values, including deleted ones, requires explicit opt-in. A
-conflicted entry cannot be used implicitly. An agent can select a revision
+New members receive current values and the ancestry needed to sync.
+Automatically replicate subsequent revisions, including intermediate edits.
+Sharing history predating membership, including deleted values, requires
+explicit opt-in. Preserve no-history retention. A conflicted entry cannot
+be used implicitly. An agent can select a revision
 for one use without resolving the conflict. Unrelated entries stay usable.
 
 Target unattended, full-access agents. Sandboxed execution is outside the
@@ -53,6 +55,9 @@ machine output free of decoration. Prefer encrypted metadata if measured
 discovery remains fast. The storage format remains open.
 
 ### What a provisioned agent can do
+
+Ship the agent workflow guide with the CLI. Make it discoverable from
+top-level help and usable without a separate skill installation.
 
 Find a credential among hundreds by name, description or intended use, then
 supply it to a program without reading the value into chat. Keep ordinary reads
@@ -124,9 +129,11 @@ never revive a deleted item. Preserve both sides of concurrent edits, including
 edit versus deletion. Synchronize unrelated entries and let agents explicitly
 resolve conflicts. A dry run only describes the plan. It is optional. Routine
 approval (`--yes`) covers unambiguous changes including deletions, never a
-conflict choice or new trust. Support explicit sync, opportunistic sync after
-writes and configurable periodic sync. Offline writes succeed locally and
-report pending propagation separately.
+conflict choice or new trust. Preview membership decisions too. Distinguish
+outbound work from missing direct confirmation. Support explicit sync,
+bounded opportunistic propagation after writes, periodic reconciliation
+every five minutes with wake catch-up, and explicit freshness before a run.
+Offline writes succeed locally and report pending propagation separately.
 
 ### What survives
 
@@ -136,6 +143,8 @@ distinct names and surface divergent same-name values with their source
 labels. Account for every source entry, preserve exact bytes and leave the
 original stores and their Git history intact. Shell interoperability
 after migration and importing old Git history are outside the requirement.
+Preserve original names during import. Reorganize credentials only after
+verifying the migration, in a separate pass using permanent IDs.
 
 Keep ordinary age-readable ciphertext and support recovering an older or
 deleted value months later. Avoid complete snapshots on ordinary

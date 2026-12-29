@@ -1,6 +1,8 @@
 # Operating Fulla
 
-Use the same development build on both ends. Start with disposable stores.
+Upgrade both ends together. This build speaks `fulla/2`. The first successful
+write to a version 1 development catalog publishes version 2. Older builds
+refuse it. Keep a separate recovery archive before upgrading. Start with disposable stores.
 The default path is `$XDG_DATA_HOME/fulla` or `~/.local/share/fulla`.
 Override it with `--store DIR`, `FULLA_DIR` or the TOML `store` key, in that
 order of precedence. Use absolute, symlink-free paths. On macOS, resolve
@@ -36,27 +38,53 @@ a local `--ssh-config`. Batch login and strict SSH host verification are
 required. A route is local. A vault introduction can travel through any
 member. To dial in reverse after enrollment, add the reverse alias using
 `peer add` with the independently checked fingerprint. Only one direction
-needs to be reachable for a two-way exchange.
+needs to be reachable for a two-way exchange. On macOS, provision
+[Local Network access](https://support.apple.com/en-gb/guide/mac-help/mchla4f49138/mac)
+for the installed executable if prompted. Exercise the scheduled job while
+someone is present before relying on unattended local SSH. Fulla uses the
+named routes and does no LAN discovery.
 
 ## Keep it current
 
-`fulla sync -n` previews changes. `fulla sync -y` exchanges current entries,
-renames, deletions and introductions for all routed vaults. Each peer sees
-the result of earlier successful exchanges in that run. A second pass may be
-needed to relay later changes. `fulla sync builder --history --yes` explicitly
-sends available older revisions **to builder**. Previously deleted values
-may be included. A no-history receiver skips them.
+`fulla sync -n` previews entry changes and signed membership decisions
+without committing on either side. A preview compares each peer with the
+current local snapshot. An apply pass uses the result from each prior peer.
+A later pass can relay changes that arrived after a peer was visited.
 
-Reads stay local. For a freshness requirement use `fulla sync builder -y &&
-fulla run -i ci/deploy -- ./deploy`. An offline peer can always know more.
-`status` reports outbound changes since each local route last acknowledged
-a sync. An inbound-only member needs a dialer. Empty pending lists cannot
-prove fleet-wide freshness.
+`fulla sync -y` exchanges changes including deletions across routed vaults.
+A newly enrolled peer gets current values and ancestry. Once an author knows
+about that member, its subsequent revisions are eligible for automatic
+delivery in both directions, including through relays. An offline author
+cannot reliably order its edits against a remote enrollment. It withholds
+intermediate versions whose eligibility it cannot establish. The latest
+value still travels. `history_withheld` counts older revisions omitted across
+the pair. A no-history receiver skips historical payloads.
+
+`fulla sync builder --history --yes` explicitly sends all available earlier
+values **to builder** in the default vault. Choose `--vault NAME` for a
+different one. This can disclose deleted values. Use only for an intentional
+backfill. Normal sync never broadens who can receive that old history.
+
+Reads stay local. `fulla run --sync -y -i ci/deploy -- ./deploy` first applies
+ordinary sync changes including deletions in the selected vault. It requires
+at least one active outgoing route and successful exchange on all such routes.
+The child uses the reopened snapshot. A missing credential or conflicting
+mapping can still prevent launch after sync. For one required peer run
+`fulla sync builder -y && fulla run -i ci/deploy -- ./deploy`.
+`run --dry-run` is local and rejects `--sync`.
+
+`fulla sync status -j` shows `pending` for outgoing routes and
+`unconfirmed_inbound` for members with no local route whose latest direct
+inventory has not confirmed these changes. They may be current through
+a relay. A later inbound visit can confirm the transfer. A shared vault
+without any dialer reports `sync.no_route` when synced on its own.
+An empty pending list cannot prove fleet-wide freshness.
 
 For opportunistic sync set `sync_after_write = true` at the top level of
 `~/.config/fulla/config.toml` (or `$XDG_CONFIG_HOME/fulla/config.toml`).
 Override this location with `FULLA_CONFIG` or `--config`. Entry mutations
-commit locally first. Failed propagation returns a warning. Retry sync
+commit locally first. The opportunistic SSH pass has a shared two-second
+budget across routes. Failed propagation returns a warning. Retry sync
 instead of repeating an add. Each SSH attempt has an eight-second connect
 timeout and a three-minute overall deadline.
 
@@ -75,7 +103,9 @@ ExecStart=%h/.local/bin/fulla sync --yes --non-interactive --json
 # fulla-sync.timer
 [Timer]
 OnStartupSec=1m
-OnUnitInactiveSec=5m
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target
@@ -84,7 +114,10 @@ WantedBy=timers.target
 Enable with `systemctl --user daemon-reload` and
 `systemctl --user enable --now fulla-sync.timer`. Use a launchd user agent
 on macOS with the same argument vector, an absolute executable path,
-`RunAtLoad` and `StartInterval` set to 300 seconds. Service logs may
+`RunAtLoad` and a `StartCalendarInterval` array with Minute values 0, 5,
+10 through 55. Calendar triggers allow a missed interval to run on wake.
+Schedule both sides where routes exist. For an inbound-only machine, set
+the timers on its dialers. Service logs may
 contain entry names. Test the service environment before relying on it.
 
 ## Resolve and recover
@@ -144,7 +177,9 @@ the sources in the report. Save the apply report privately to associate
 revision IDs with their origins. Equal names and values coalesce. Different
 values under one name become separate heads. Never infer extra fields from
 a path. Use IDs from `list -j` for legacy names containing reserved syntax.
-Inspect all conflicts before enrolling other machines. Source Git history
+Inspect all conflicts before enrolling other machines. Preserve the original
+names until migration is verified. Then reorganize by ID, adding fields,
+descriptions, tags and mappings in a separate pass. Source Git history
 stays with pa. There is no alternating-writer or prototype-store upgrade mode.
 
 ## Back up independently
