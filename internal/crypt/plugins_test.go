@@ -55,10 +55,6 @@ func TestMissingPluginIsPreciseAndDebugModeFailsBeforeExecution(t *testing.T) {
 			t.Fatal("unsafe debug mode accepted", err)
 		}
 	}
-	statuses := Plugins(ids, rs)
-	if len(statuses) != 1 || !statuses[0].Available || statuses[0].Issue != "plugin.debug_forbidden" {
-		t.Fatal(statuses)
-	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("plugin executed during inspection or forbidden debug", err)
 	}

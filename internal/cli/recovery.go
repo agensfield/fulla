@@ -3,9 +3,12 @@ package cli
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"filippo.io/age"
 	"github.com/agensfield/fulla/internal/crypt"
@@ -201,6 +204,13 @@ func (a *App) archive(p invocation, dir string) (any, error) {
 		return nil, err
 	}
 	a.heading(p.Command)
+	a.line("Local snapshot · %s", report.Created.UTC().Format(time.RFC3339))
+	for _, name := range slices.Sorted(maps.Keys(report.Vaults)) {
+		a.line("  %s  %d entries", name, report.Vaults[name])
+	}
+	if full && export {
+		a.line("Offline peers may have newer changes.")
+	}
 	a.line("%d vaults · %d revisions · %d values", len(report.Vaults), report.Revisions, report.Values)
 	return report, nil
 }

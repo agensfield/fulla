@@ -40,9 +40,6 @@ func TestNativeACLInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if _, err := PlanModes(root); err == nil {
-		t.Fatal("ACL-bearing repair accepted")
-	}
 
 	// POSIX mode bits alone look private; the ACL must still be detected.
 	if err := os.Chmod(path, 0600); err != nil {

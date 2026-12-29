@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/agensfield/fulla/internal/config"
 	"github.com/agensfield/fulla/internal/crypt"
@@ -299,12 +302,31 @@ func (a *App) fill(p invocation, c *config.Resolved, s *store.Store, r *store.Re
 			fd = "0"
 		}
 		if src.kind == "field-fd" || p.has("stdin") {
+			n, e := strconv.Atoi(fd)
+			if e != nil || n < 0 || n == 1 || n == 2 || strconv.Itoa(n) != fd {
+				return fault.Usage("invalid inherited descriptor")
+			}
+			if src.kind == "field-fd" {
+				if flags, err := unix.FcntlInt(uintptr(n), unix.F_GETFL, 0); err != nil || flags&unix.O_ACCMODE == unix.O_WRONLY {
+					return fault.Usage("provide a readable descriptor")
+				}
+			}
 			if used[fd] {
 				return fault.Usage("descriptor already used")
 			}
 			used[fd] = true
 		}
 		if dry {
+			if src.kind == "field-file" {
+				if err := checkFile(src.arg, crypt.MaxEntryBytes); err != nil {
+					return err
+				}
+			}
+			if p.has("generate") {
+				if _, e := a.input(p, c); e != nil {
+					return e
+				}
+			}
 			r.Fields[src.field] = store.ID()
 			continue
 		}
@@ -343,10 +365,16 @@ func (a *App) fill(p invocation, c *config.Resolved, s *store.Store, r *store.Re
 	}
 	return nil
 }
-func readFile(file string, limit int64) ([]byte, error) {
+func checkFile(file string, limit int64) error {
 	info, err := os.Lstat(file)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, fault.New("input.invalid", "expected a bounded regular file")
+		return fault.New("input.invalid", "expected a bounded regular file")
+	}
+	return nil
+}
+func readFile(file string, limit int64) ([]byte, error) {
+	if err := checkFile(file, limit); err != nil {
+		return nil, err
 	}
 	f, err := os.Open(file)
 	if err != nil {

@@ -9,7 +9,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+
+	"github.com/agensfield/fulla/internal/securefs"
 
 	"github.com/agensfield/fulla/internal/config"
 	"github.com/agensfield/fulla/internal/fault"
@@ -121,7 +124,7 @@ func (a *App) run(p invocation, c *config.Resolved, s *store.Store, v *store.Vau
 	if p.has("dry-run") {
 		a.heading("run · preview")
 		for _, b := range list {
-			a.line("  %-16s %s %s::%s  %s", b.Target, a.ink(80, "←"), b.Name, b.Field, a.ink(110, b.Revision[:8]))
+			a.line("  %-5s %-16s %s %s::%s  %s", b.Kind, b.Target, a.ink(80, "←"), b.Name, b.Field, a.ink(110, b.Revision[:8]))
 		}
 		return object{"mappings": list, "dry_run": true}, nil
 	}
@@ -129,6 +132,13 @@ func (a *App) run(p invocation, c *config.Resolved, s *store.Store, v *store.Vau
 	if err != nil {
 		return nil, fault.New("run.executable_missing", "cannot resolve executable")
 	}
+	var writers sync.WaitGroup
+	defer func() {
+		writers.Wait()
+		for _, b := range list {
+			clear(b.value)
+		}
+	}()
 	managed := false
 	for i := range list {
 		b := &list[i]
@@ -160,19 +170,29 @@ func (a *App) run(p invocation, c *config.Resolved, s *store.Store, v *store.Vau
 	}
 	cmd := &exec.Cmd{Path: exe, Args: p.Tail, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
 	var dir string
+	var private *os.Root
 	var readers []*os.File
 	for _, b := range list {
 		switch b.Kind {
 		case "file":
 			if dir == "" {
-				dir, err = os.MkdirTemp("", "fulla-run-")
+				dir, err = os.MkdirTemp(a.tempBase(), "fulla-run-")
 				if err != nil {
 					return nil, err
 				}
 				defer os.RemoveAll(dir)
+				dir, err = filepath.EvalSymlinks(dir)
+				if err != nil {
+					return nil, err
+				}
+				private, err = securefs.Open(dir)
+				if err != nil {
+					return nil, err
+				}
+				defer private.Close()
 			}
 			name := filepath.Join(dir, b.Target)
-			if err = os.WriteFile(name, b.value, 0600); err != nil {
+			if err = securefs.WriteNew(private, b.Target, b.value); err != nil {
 				return nil, err
 			}
 			env[b.Target] = name
@@ -193,7 +213,7 @@ func (a *App) run(p invocation, c *config.Resolved, s *store.Store, v *store.Vau
 				}
 				cmd.ExtraFiles[fd-3] = rd
 			}
-			go func() { defer wr.Close(); _, _ = wr.Write(b.value) }()
+			writers.Go(func() { defer wr.Close(); _, _ = wr.Write(b.value) })
 		}
 	}
 	cmd.Env = environment()

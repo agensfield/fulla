@@ -180,12 +180,7 @@ func (a *App) editValue(ctx context.Context, tty *os.File, c *config.Resolved, o
 	if err != nil {
 		return nil, fault.New("editor.unavailable", "configured editor is unavailable")
 	}
-	base := a.Getenv("TMPDIR")
-	if base == "" && runtime.GOOS == "linux" {
-		if info, e := os.Stat("/dev/shm"); e == nil && info.IsDir() {
-			base = "/dev/shm"
-		}
-	}
+	base := a.tempBase()
 	dir, err := os.MkdirTemp(base, "fulla-edit-")
 	if err != nil {
 		return nil, fault.New("editor.temp_failed", "could not create private editor directory")
@@ -231,4 +226,14 @@ func (a *App) editValue(ctx context.Context, tty *os.File, c *config.Resolved, o
 		return nil, fault.New("editor.invalid_output", "edited file must remain a private regular file within the entry size limit")
 	}
 	return value, nil
+}
+
+func (a *App) tempBase() string {
+	base := a.Getenv("TMPDIR")
+	if base == "" && runtime.GOOS == "linux" {
+		if info, e := os.Stat("/dev/shm"); e == nil && info.IsDir() {
+			base = "/dev/shm"
+		}
+	}
+	return base
 }

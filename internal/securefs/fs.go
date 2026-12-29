@@ -75,13 +75,7 @@ func ValidateInfo(name string, info fs.FileInfo, private bool) error {
 	return nil
 }
 
-func Open(name string) (*os.Root, error) { return open(name, false) }
-
-// OpenForModeRepair permits mode issues only; callers must inspect the whole
-// tree and acquire the shared store lock before applying any repairs.
-func OpenForModeRepair(name string) (*os.Root, error) { return open(name, true) }
-
-func open(name string, repair bool) (*os.Root, error) {
+func Open(name string) (*os.Root, error) {
 	name, err := Canonical(name, false)
 	if err != nil {
 		return nil, err
@@ -93,13 +87,8 @@ func open(name string, repair bool) (*os.Root, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("not a directory: %s", name)
 	}
-	if err := validateObject(name, info); err != nil {
+	if err := ValidateInfo(name, info, true); err != nil {
 		return nil, err
-	}
-	if !repair {
-		if err := ValidateInfo(name, info, true); err != nil {
-			return nil, err
-		}
 	}
 	root, err := os.OpenRoot(name)
 	if err != nil {
@@ -110,7 +99,7 @@ func open(name string, repair bool) (*os.Root, error) {
 		root.Close()
 		return nil, fmt.Errorf("directory changed while opening: %s", name)
 	}
-	if !repair {
+	{
 		f, err := inspectModeFile(root, ".", opened)
 		if err != nil {
 			root.Close()
@@ -208,35 +197,6 @@ func WriteNew(root *os.Root, name string, data []byte) (err error) {
 		return err
 	}
 	return SyncDir(root, filepath.Dir(name))
-}
-
-// PublishNew exposes only a complete synced file, with atomic no-replace rename.
-func PublishNew(root *os.Root, name string, data []byte) error {
-	_, err := PublishNewPublished(root, name, data)
-	return err
-}
-
-// PublishNewPublished distinguishes atomic no-replace publication from later
-// directory synchronization, without asserting durability after a sync failure.
-func PublishNewPublished(root *os.Root, name string, data []byte) (bool, error) {
-	return publishNewPublished(root, name, data, SyncDir)
-}
-
-func publishNewPublished(root *os.Root, name string, data []byte, syncParent func(*os.Root, string) error) (bool, error) {
-	parent, err := root.OpenRoot(filepath.Dir(name))
-	if err != nil {
-		return false, err
-	}
-	defer parent.Close()
-	tmp := ".fulla-stage-" + ID()
-	if err := WriteNew(parent, tmp, data); err != nil {
-		return false, err
-	}
-	defer parent.Remove(tmp)
-	if err := RenameNew(parent, tmp, filepath.Base(name)); err != nil {
-		return false, err
-	}
-	return true, syncParent(parent, ".")
 }
 
 // Replace atomically updates an already-owned file. No-replace publication is
