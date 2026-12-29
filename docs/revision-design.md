@@ -1,6 +1,6 @@
 # Native history and proposed entry design
 
-December 30, 2026. [Revision 4](product-spec.md) chooses native history,
+December 30, 2026. [Revision 5](product-spec.md) chooses native history,
 vault defaults, stable IDs, short references and flat fields. The storage
 layout, ID encoding and invocation examples below are design proposals.
 The prototype still addresses entries by file path.
@@ -110,7 +110,7 @@ fulla run --inject ci/publish --inject staging/db \
 Resolve against one catalog snapshot. Expand only explicitly mapped fields.
 Reject duplicate destinations across all sources and report both references.
 Validate every selection before launching anything. A missing field, conflict
-or bad destination prevents the entire launch. A proposed `run --dry-run`
+or bad destination prevents the entire launch. The required `run --dry-run`
 shows references, revisions and destinations, excluding values. It cannot
 guarantee that a value will decrypt or fit its destination.
 
@@ -120,6 +120,29 @@ invocations when different steps need different secrets. Keep shell parsing
 out of Fulla. For environment delivery, never interpolate values into argv.
 Release the local lock before starting a potentially long command. An edit
 during a run affects the next invocation. No persistent shell exports needed.
+
+## Batch and membership proposals
+
+Use the same planner for a single operation and a batch. Short forms accept
+lists of names or explicit pairs. For a mixed batch, consider a JSON manifest
+with operation, target and file or descriptor references. Keep secret values
+out of the manifest. Preview the exact targets. For one vault, validate the
+whole batch, stage its immutable objects, then publish one catalog update.
+An error before publication leaves the old catalog usable. Keep peer
+propagation separate. Avoid distributed atomicity claims.
+
+For enrollment, separate the device identity from any SSH route. For example,
+A verifies D and explicitly admits D to one vault. B learns that decision
+from A. C can learn it through B without needing an SSH route to A. The
+decision must travel with verifiable evidence of its author and scope. A
+relay cannot grant itself authority by copying a peer name. A newly admitted
+machine should receive a current snapshot, not pre-enrollment values relayed
+by an older member. Local initiator preferences stay local.
+
+Before implementing peer exchange, settle how concurrent removal and
+introduction interact. In particular test B removing A while A introduces D
+offline. Hold disputed membership changes for explicit resolution. Test that
+old membership state cannot revive a removed identity after restore.
 
 ## Review before freezing the format
 

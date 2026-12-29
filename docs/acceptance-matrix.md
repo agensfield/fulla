@@ -1,7 +1,7 @@
-# Full-spec acceptance matrix
+# Prototype acceptance matrix
 
-Audited against [the locked contract](product-spec.md) at implementation commit
-`0460151`, 2026-09-06. This is the current acceptance index; the chronological
+Historical evidence against [revision 1](https://github.com/agensfield/fulla/blob/e24c95d99615f6e9fa6dfa72e9dcda3b32d65d1d/docs/product-spec.md) at implementation commit
+`0460151`, 2026-09-06. The chronological
 [development ledger](development-status.md) retains individual experiments,
 failures, fixes, and CI receipts. The full goal is not complete.
 

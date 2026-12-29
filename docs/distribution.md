@@ -1,7 +1,7 @@
 # Distribution
 
 Fulla has no published preview yet. Creating packages is not release acceptance.
-The locked release gates remain in [the product spec](product-spec.md).
+This describes prototype packaging. See the [product spec](product-spec.md) for current delivery goals.
 
 ## Build and inspect packages
 
